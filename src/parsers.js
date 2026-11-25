@@ -170,6 +170,94 @@ function pendingBackground(s, now = Date.now()) {
   return n;
 }
 
+// Lines of a reply that are prose: fenced code and `>` quotes often show a
+// marker or command as an example rather than say it.
+function proseLines(text) {
+  const out = [];
+  let fence = false;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim();
+    if (line.startsWith('```')) { fence = !fence; continue; }
+    if (fence || line.startsWith('>')) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+// A workflow that prints "[X/N] Stage" at the start of each stage, maybe
+// wrapped in ** / __ / ` and with the name in []. Only a marker at the start
+// of a line counts, so "back to [4/12]" mid-sentence does not. The name ends
+// at the closing wrapper or where the sentence carries on ("— …", ": …").
+const STAGE_RE = /^(?:\*\*|__|`)?\[(\d{1,2})\/(\d{1,2})\](?:\*\*|__|`)?[ \t]+(.+)$/;
+const STAGE_NAME_END = /\*\*|__|`|\s[—–-]\s|[:：(（，,。]/;
+
+function findStage(text) {
+  let hit = null;
+  for (const line of proseLines(text)) {
+    const m = line.match(STAGE_RE);
+    if (!m) continue;
+    const n = Number(m[1]), total = Number(m[2]);
+    if (total < 3 || total > 15 || n < 1 || n > total) continue;
+    const bracketed = m[3].match(/^\[([^\]\n]+)\]/);
+    const name = (bracketed ? bracketed[1] : m[3].split(STAGE_NAME_END)[0]).replace(/[`*[\]]/g, '').trim().slice(0, 40);
+    if (name) hit = { n, total, name };
+  }
+  return hit;
+}
+
+// A reply that hands you a `/rename NAME` to paste is naming the session.
+// Rule text quoting the pattern (t{number}-…, t2273-xxx, t2078-desc) is not.
+function findRename(text) {
+  let hit = null;
+  for (const line of proseLines(text)) {
+    for (const m of line.matchAll(/`\/rename[ \t]+([^\s`]+)[ \t]*`/g)) {
+      const name = m[1];
+      if (/[{}<>…]|\.\.\./.test(name) || name === 'xxx' || name.endsWith('-xxx') || name.endsWith('desc')) continue;
+      hit = name;
+    }
+  }
+  return hit;
+}
+
+// What one Claude log line says about the session's name and stage, without
+// touching its status. Shared by applyClaude and the watcher's backfill of
+// the skipped middle of big logs.
+function extractClaudeMeta(d) {
+  if (!d || typeof d !== 'object') return {};
+  switch (d.type) {
+    case 'custom-title': return d.customTitle ? { customTitle: d.customTitle } : {};
+    case 'agent-name': return d.agentName ? { agentName: d.agentName } : {};
+    case 'ai-title': return d.aiTitle ? { aiTitle: d.aiTitle } : {};
+    case 'assistant': {
+      // Subagents and API errors don't speak for the main session.
+      if (d.isSidechain || d.isApiErrorMessage) return {};
+      const blocks = Array.isArray(d.message?.content) ? d.message.content : [];
+      const out = {};
+      for (const b of blocks) {
+        if (b.type !== 'text' || typeof b.text !== 'string') continue;
+        const stage = findStage(b.text);
+        if (stage) {
+          const at = Date.parse(d.timestamp);
+          out.stage = { ...stage, at: Number.isFinite(at) ? at : null };
+        }
+        const name = findRename(b.text);
+        if (name) out.suggestedTitle = name;
+      }
+      return out;
+    }
+  }
+  return {};
+}
+
+const CLAUDE_META = ['stage', 'suggestedTitle', 'customTitle', 'agentName', 'aiTitle'];
+
+// Your own rename beats everything, then the agent name, then the name the
+// reply suggested, then Claude Code's summary; a subagent falls back to the
+// first line of its task.
+function claudeTitle(s) {
+  s.title = s.customTitle || s.agentName || s.suggestedTitle || s.aiTitle || s.firstLine || null;
+}
+
 function applyClaude(s, d) {
   const ts = stamp(s, d.timestamp);
   if (d.cwd) s.cwd = d.cwd;
@@ -182,10 +270,10 @@ function applyClaude(s, d) {
       if (d.attachment?.type === 'queued_command') applyNotification(s, d.attachment.prompt);
       return;
     case 'custom-title':
-      if (d.customTitle) s.title = d.customTitle;
-      return;
     case 'agent-name':
-      if (!s.title && d.agentName) s.title = d.agentName;
+    case 'ai-title':
+      Object.assign(s, extractClaudeMeta(d));
+      claudeTitle(s);
       return;
     case 'system':
       if (d.subtype === 'stop_hook_summary') set(s, 'done', null);
@@ -216,7 +304,7 @@ function applyClaude(s, d) {
       if (isNotification) applyNotification(s, text);
       else {
         s.prompt = cmd ? cmd[1].trim() : clean(text);
-        if (!s.title && d.isSidechain) s.title = clean(text, 80);
+        if (!s.firstLine && d.isSidechain) { s.firstLine = clean(text, 80); claudeTitle(s); }
         s.reply = null;
       }
       s.turnStartedAt = ts;
@@ -241,6 +329,11 @@ function applyClaude(s, d) {
         set(s, 'error', null);
         s.error = s.reply;
       }
+      // A stage spans many turns, so a new marker replaces the old one but
+      // nothing clears it.
+      const meta = extractClaudeMeta(d);
+      if (meta.stage) s.stage = meta.stage;
+      if (meta.suggestedTitle) { s.suggestedTitle = meta.suggestedTitle; claudeTitle(s); }
       return;
     }
   }
@@ -485,4 +578,7 @@ function applyGeminiDocument(s, doc) {
   applyGemini(s, { $set: doc });
 }
 
-module.exports = { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, clean, pendingBackground, BG_MAX_MS };
+module.exports = {
+  newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, clean, pendingBackground, BG_MAX_MS,
+  extractClaudeMeta, claudeTitle, CLAUDE_META,
+};
