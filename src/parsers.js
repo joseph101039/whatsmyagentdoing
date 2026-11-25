@@ -196,10 +196,11 @@ function graphemeCap(text, n) {
 // A workflow that prints "[X/N] Stage" at the start of each stage, maybe
 // wrapped in ** / __ / ` and with the name in []. Only a marker at the start
 // of a line counts, so "back to [4/12]" mid-sentence does not. The name ends
-// at the closing wrapper or where an explanation starts ("— …", ": …",
-// "(…)"); a comma is part of a name like "Review, Security".
+// at the closing wrapper, where an explanation starts ("— …", ": …",
+// "(…)") or where the sentence ends ("。", "；", ". ", "; "). A comma is
+// part of a name like "Review, Security"; a full-width one ends a clause.
 const STAGE_RE = /^(?:\*\*|__|`)?\[(\d{1,2})\/(\d{1,2})\](?:\*\*|__|`)?[ \t]+(.+)$/;
-const STAGE_NAME_END = /\*\*|__|`|\s[—–-]\s|[:：(（]/;
+const STAGE_NAME_END = /\*\*|__|`|\s[—–-]\s|[:：(（，。；]|[.;](?=\s|$)/;
 
 function findStage(lines) {
   let hit = null;
