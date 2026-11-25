@@ -1516,8 +1516,8 @@
       return { x, y: headTop, act: st.act, hit };
     }
 
-    // Draws the status bubble and labels above a head; returns the topmost y
-    // drawn, so the hover area can reach every label.
+    // Draws the status bubble and labels above a head; returns the box they
+    // cover (x0, x1, y0 = topmost), so the hover area can reach every label.
     bubble(p, at) {
       const c = this.ctx;
       const t = this.t / 1000;
@@ -1534,6 +1534,7 @@
       const badge = this.showAgent && AGENT_BADGES[s.agent];
       // ring: status colour for the outline and a dot before the text, so the
       // name tag alone tells the state even when no bubble is drawn.
+      let left = x, right = x;
       const pill = (text, fg, bg, yy, alpha = 1, identify = false, ring = null) => {
         c.globalAlpha = alpha;
         let tx = text;
@@ -1542,6 +1543,7 @@
         const dot = ring ? 10 : 0;
         const w = c.measureText(tx).width + 12 + extra + dot;
         const height = extra ? 22 : 16;
+        left = Math.min(left, x - w / 2); right = Math.max(right, x + w / 2);
         this.roundRect(x - w / 2, yy - height / 2, w, height, 8, bg, ring);
         c.fillStyle = fg;
         c.fillText(tx, x + (extra + dot) / 2, yy + 0.5);
@@ -1653,7 +1655,16 @@
         peak = top - 12;
       }
       c.restore();
-      return peak;
+      return { x0: left, x1: right, y0: peak, y1: at.y };
+    }
+
+    // The labels above a head are drawn over everyone, and can be far wider
+    // than the body: the person's own hit area reaches up to the topmost one,
+    // and an extra entry after all bodies covers their full width. b is in
+    // the drawing coordinates of bubble(); map turns them into hit ones.
+    labelHit(p, at, b, map = (v) => v, mapY = map) {
+      at.hit.y0 = Math.min(at.hit.y0, mapY(b.y0));
+      this.labelHits.push({ key: p.key, x0: map(b.x0), x1: map(b.x1), y0: mapY(b.y0), y1: mapY(b.y1) });
     }
 
     agentBadge(badge, x, y) {
@@ -1808,6 +1819,7 @@
       items.sort((a, b) => a.depth - b.depth);
 
       this.hit = [];
+      this.labelHits = [];
       const heads = [];
       for (const it of items) {
         if (it.person) heads.push([it.person, this.person(it.person)]);
@@ -1818,14 +1830,16 @@
         // Keep labels readable when the room is scaled down for a small window.
         c.save();
         c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        const { zoom, ox, oy } = this.cam;
         for (const [p, at] of heads) {
-          const peak = this.bubble(p, { ...at, x: at.x * this.cam.zoom + this.cam.ox, y: at.y * this.cam.zoom + this.cam.oy });
-          at.hit.y0 = Math.min(at.hit.y0, (peak - this.cam.oy) / this.cam.zoom);
+          const b = this.bubble(p, { ...at, x: at.x * zoom + ox, y: at.y * zoom + oy });
+          this.labelHit(p, at, b, (v) => (v - ox) / zoom, (v) => (v - oy) / zoom);
         }
         c.restore();
       } else {
-        for (const [p, at] of heads) at.hit.y0 = Math.min(at.hit.y0, this.bubble(p, at));
+        for (const [p, at] of heads) this.labelHit(p, at, this.bubble(p, at));
       }
+      this.hit.push(...this.labelHits.splice(0));
 
       if (this.offDuty > 0) {
         const d = this.iso(0.2, this.plan.door.y + 0.9, 0);

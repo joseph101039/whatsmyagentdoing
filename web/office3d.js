@@ -1355,7 +1355,9 @@ export class Office3D extends window.Office {
       this.hit.push(hit);
     }
     heads.sort((a, b) => b[2] - a[2]);
-    for (const [p, at] of heads) at.hit.y0 = Math.min(at.hit.y0, this.bubble(p, at));
+    this.labelHits = [];
+    for (const [p, at] of heads) this.labelHit(p, at, this.bubble(p, at));
+    this.hit.push(...this.labelHits.splice(0));
     if (this.offDuty > 0) {
       c.font = '600 11px ui-sans-serif, system-ui, -apple-system, "PingFang TC", sans-serif';
       c.textAlign = 'left';
