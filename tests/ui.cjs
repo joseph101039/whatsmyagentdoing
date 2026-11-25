@@ -66,6 +66,63 @@ async function labelHover(page,key){
  const wide=Math.max(name.w,row.w)>drawn.hit.x1-drawn.hit.x0;
  return {held:seen.every(v=>v.hover===key&&v.tip===key&&v.shown==='block'),covered:drawn.hit.y0<=name.y,wide};
 }
+// Two neighbours, the second placed just behind the first: a body lying
+// between the first one's labels and head belongs to its owner (nothing of
+// the first is drawn there), and every drawn label belongs to the person it
+// labels. Walking is paused while the mouse moves.
+async function neighbourHover(page){
+ const keys=['claude:one','codex:two'];
+ await page.evaluate(s=>onData({now:Date.now(),sessions:s}),sessions.filter(s=>keys.includes(s.key)));
+ await page.waitForFunction(ks=>office.people.size===2&&ks.every(k=>{const p=office.people.get(k);return p&&!p.path.length&&p.mode==='work'}),keys,{timeout:30000});
+ const box=await page.evaluate(()=>{const r=office.canvas.getBoundingClientRect();return {x:r.left,y:r.top}});
+ const plan=await page.evaluate(ks=>{
+  const [ka,kb]=ks,A=office.people.get(ka),B=office.people.get(kb);
+  window.__saved={x:B.x,y:B.y,step:office.step};office.step=()=>{};
+  const ctx=office.ctx;
+  // m: a margin, since the mouse lands on whole pixels
+  const inside=(h,x,y,m=0)=>x>=h.x0-m&&x<=h.x1+m&&y>=h.y0-m&&y<=h.y1+m;
+  const measure=()=>{
+   let head=null;const ob=office.bubble;
+   office.bubble=function(q,at){if(q.key===ka){const m=ctx.getTransform();head=(m.d*at.y+m.f)/office.dpr}return ob.call(this,q,at)};
+   try{office.frame(performance.now())}finally{office.bubble=ob}
+   const hit=office.hit.map(h=>({...h}));
+   const owner=(x,y)=>{for(let i=hit.length-1;i>=0;i--)if(inside(hit[i],x,y))return hit[i].key;return null};
+   const labels=hit.filter(h=>h.label),la=labels.filter(h=>h.key===ka);
+   // what one box from A's widest label down to its head used to cover
+   const u={x0:Math.min(...la.map(h=>h.x0)),x1:Math.max(...la.map(h=>h.x1)),y0:Math.min(...la.map(h=>h.y0)),y1:head};
+   const body=hit.find(h=>h.key===kb&&!h.label),own=hit.find(h=>h.key===ka&&!h.label);
+   let gap=null;
+   for(let y=Math.max(u.y0,body.y0)+3;y<=Math.min(u.y1,body.y1)-3&&!gap;y+=2)for(let x=Math.max(u.x0,body.x0)+3;x<=Math.min(u.x1,body.x1)-3;x+=2){
+    if(labels.some(h=>inside(h,x,y,3))||inside(own,x,y,3))continue;
+    if(owner(x,y)===kb){gap={x,y,want:kb};break;}
+   }
+   const pills=[];
+   for(const h of labels)for(const [x,y] of [[(h.x0+h.x1)/2,(h.y0+h.y1)/2],[h.x0+4,(h.y0+h.y1)/2],[h.x1-4,(h.y0+h.y1)/2]])
+    if(!labels.some(o=>o.key!==h.key&&inside(o,x,y,3)))pills.push({x,y,want:h.key});
+   return {gap,pills};
+  };
+  // try spots behind and beside A until B's body crosses the space under A's labels
+  for(let dy=-0.5;dy>=-2.5;dy-=0.25)for(let dx=-1.5;dx<=1.5;dx+=0.25){
+   B.x=A.x+dx;B.y=A.y+dy;
+   const m=measure();
+   if(m.gap)return m;
+  }
+  return measure();
+ },keys);
+ const got=[];
+ try{
+  for(const pt of [...(plan.gap?[plan.gap]:[]),...plan.pills]){
+   await page.mouse.move(box.x+pt.x,box.y+pt.y);
+   await page.waitForTimeout(40);
+   got.push({...pt,hover:await page.evaluate(()=>office.hoverKey)});
+  }
+ }finally{
+  await page.mouse.move(1,1);
+  await page.evaluate(k=>{const B=office.people.get(k),s=window.__saved;B.x=s.x;B.y=s.y;office.step=s.step;delete window.__saved},keys[1]);
+ }
+ await stable(page);
+ return {gap:!!plan.gap,pills:new Set(plan.pills.map(p=>p.want)).size,wrong:got.filter(g=>g.hover!==g.want)};
+}
 async function openSettings(page) {
  if (!(await page.locator('#settingsMenu').getAttribute('open') !== null)) await page.click('#settingsMenu > summary');
 }
@@ -256,12 +313,13 @@ async function drawnLogos(target) {
    assert.deepEqual(r,{held:true,covered:true,wide:true},key);
   }
   await stable(page);
+  assert.deepEqual(await neighbourHover(page),{gap:true,pills:2,wrong:[]});
   const cards=await page.evaluate(()=>{const f=(k,m)=>card(state.data.sessions.find(s=>s.key===k),Date.now(),m);return {stage:f('claude:one'),list:f('codex:sub'),tip:f('codex:sub','tooltip')}});
   assert.match(cards.stage,/Stage 2\/12 · Planning/);
   assert.equal(cards.list.includes('class="task"'),false);
   assert.match(cards.tip,/<div class="task">Task: 修正集字交付文件並重傳 Taiga<\/div>/);
   assert.equal(await page.evaluate(()=>OfficeTaskLabel('修正集字交付文件並重傳 Taiga')),'修正集字交…');
-  check('2D: the stage row and a subagent task sit between bubble and name, hover holds across both rows, and only the tooltip shows the full task');
+  check('2D: the stage row and a subagent task sit between bubble and name, hover holds across both rows, a body under a neighbour\'s labels stays its owner\'s, and only the tooltip shows the full task');
   const chips=await page.evaluate(()=>{
    const n=[...document.querySelectorAll('#summary .chip b')].map(b=>+b.textContent);
    const present=state.data.sessions.filter(s=>s.alive!==false&&(state.showSub||!s.subagent)).length;
@@ -333,7 +391,8 @@ async function drawnLogos(target) {
    assert.deepEqual(r,{held:true,covered:true,wide:true},key);
   }
   await stable(page);
-  check('3D: hover holds from the stage or task row up to the name tag');
+  assert.deepEqual(await neighbourHover(page),{gap:true,pills:2,wrong:[]});
+  check('3D: hover holds from the stage or task row up to the name tag, and each label or body belongs to its owner');
   const other=await context.newPage();await other.goto(base);await stable(other);
   await openSettings(page);await page.click('#agentSeg [data-v=codex]');await other.waitForFunction(()=>state.agent==='codex');
   await openSettings(other);await other.click('#agentSeg [data-v=all]');await page.waitForFunction(()=>state.agent==='all');

@@ -72,7 +72,13 @@ test('F4: wrapped and bracketed markers all read as the same stage', () => {
   assert.equal(stageOf(reply('[5/12] ' + 'x'.repeat(60))).name.length, 40);
   // commas are part of a name; only explanations after a separator are cut
   assert.equal(stageOf(reply('[2/12] Review, Security')).name, 'Review, Security');
-  assert.equal(stageOf(reply('[6/12] Testing 結束，接下來是 Commit。')).name, 'Testing 結束，接下來是 Commit。');
+  assert.equal(stageOf(reply('[6/12] Testing 結束，接下來是 Commit。')).name, 'Testing 結束');
+  assert.equal(stageOf(reply('[6/12] Testing。下一步')).name, 'Testing');
+  assert.equal(stageOf(reply('[6/12] Testing；然後 Commit')).name, 'Testing');
+  assert.equal(stageOf(reply('[3/10] Minimal Fix. Then the test')).name, 'Minimal Fix');
+  assert.equal(stageOf(reply('[3/10] Minimal Fix; then the test')).name, 'Minimal Fix');
+  assert.equal(stageOf(reply('[3/10] Minimal Fix.')).name, 'Minimal Fix');
+  assert.equal(stageOf(reply('[4/12] v1.2 rollout')).name, 'v1.2 rollout');
   // the 40-character cap counts graphemes, so an emoji is never cut in half
   const emoji = stageOf(reply('[5/12] ' + 'x'.repeat(39) + '👨‍👩‍👧😀')).name;
   assert.equal(emoji, 'x'.repeat(39) + '👨‍👩‍👧');
@@ -308,6 +314,26 @@ test('a live update to a head-sourced field is not undone by the backfill', () =
   fs.appendFileSync(file, JSON.stringify(reply('[4/12] Implementation', { timestamp: new Date().toISOString() })) + '\n');
   for (let i = 0; i < 200 && w.backfills.has(file); i++) w.tick();
   assert.equal(session(w, id).stage.n, 4);
+});
+
+test('a live line that sets a field back to the head value still beats the middle', () => {
+  const { id, file } = bigLog(
+    [{ ...custom, customTitle: 'B' }, reply('[2/12] Planning')],
+    [endTurn],
+    { head: [{ ...custom, customTitle: 'A' }, reply('[1/12] Brainstorming')], tailPad: 1100 * KB },
+  );
+  const w = new Watcher({ hours: 24, backfill: { chunk: 16 * KB, perTick: 16 * KB } });
+  w.tick();
+  assert.equal(session(w, id).title, 'A');
+  assert.ok(w.backfills.has(file), 'backfill still pending');
+  // the newest lines repeat the head's values exactly
+  const now = new Date().toISOString();
+  fs.appendFileSync(file, JSON.stringify({ ...custom, customTitle: 'A' }) + '\n' + JSON.stringify(reply('[1/12] Brainstorming', { timestamp: now })) + '\n');
+  for (let i = 0; i < 200 && w.backfills.has(file); i++) w.tick();
+  assert.equal(w.backfills.has(file), false);
+  const s = session(w, id);
+  assert.equal(s.title, 'A');
+  assert.equal(s.stage.n, 1);
 });
 
 test('the newest of several middle values is the one kept', () => {
