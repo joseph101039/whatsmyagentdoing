@@ -1516,8 +1516,8 @@
       return { x, y: headTop, act: st.act, hit };
     }
 
-    // Draws the status bubble and labels above a head; returns the box they
-    // cover (x0, x1, y0 = topmost), so the hover area can reach every label.
+    // Draws the status bubble and labels above a head; returns the topmost y
+    // drawn and the box of each label, so hovering any of them finds its owner.
     bubble(p, at) {
       const c = this.ctx;
       const t = this.t / 1000;
@@ -1534,7 +1534,9 @@
       const badge = this.showAgent && AGENT_BADGES[s.agent];
       // ring: status colour for the outline and a dot before the text, so the
       // name tag alone tells the state even when no bubble is drawn.
-      let left = x, right = x;
+      // 2px around each label closes the 3px gap between stacked pills
+      const boxes = [];
+      const box = (x0, x1, y0, y1) => boxes.push({ x0: x0 - 2, x1: x1 + 2, y0: y0 - 2, y1: y1 + 2 });
       const pill = (text, fg, bg, yy, alpha = 1, identify = false, ring = null) => {
         c.globalAlpha = alpha;
         let tx = text;
@@ -1543,7 +1545,7 @@
         const dot = ring ? 10 : 0;
         const w = c.measureText(tx).width + 12 + extra + dot;
         const height = extra ? 22 : 16;
-        left = Math.min(left, x - w / 2); right = Math.max(right, x + w / 2);
+        box(x - w / 2, x + w / 2, yy - height / 2, yy + height / 2);
         this.roundRect(x - w / 2, yy - height / 2, w, height, 8, bg, ring);
         c.fillStyle = fg;
         c.fillText(tx, x + (extra + dot) / 2, yy + 0.5);
@@ -1649,22 +1651,26 @@
         c.strokeStyle = ring; c.lineWidth = 2;
         c.beginPath(); c.arc(x, top - 11, 11, 0, Math.PI * 2); c.stroke();
         peak = top - 23;
+        box(x - 12, x + 12, peak, top + 1);
       } else {
         c.fillStyle = ring;
         c.beginPath(); c.arc(x, top - 8, 4, 0, Math.PI * 2); c.fill();
         peak = top - 12;
       }
       c.restore();
-      return { x0: left, x1: right, y0: peak, y1: at.y };
+      return { y0: peak, boxes };
     }
 
-    // The labels above a head are drawn over everyone, and can be far wider
+    // The labels above a head are drawn over everyone and can be far wider
     // than the body: the person's own hit area reaches up to the topmost one,
-    // and an extra entry after all bodies covers their full width. b is in
-    // the drawing coordinates of bubble(); map turns them into hit ones.
+    // and each label gets its own entry after all bodies, so it wins where
+    // it is drawn and nowhere else. b is in the drawing coordinates of
+    // bubble(); map turns them into hit ones.
     labelHit(p, at, b, map = (v) => v, mapY = map) {
       at.hit.y0 = Math.min(at.hit.y0, mapY(b.y0));
-      this.labelHits.push({ key: p.key, x0: map(b.x0), x1: map(b.x1), y0: mapY(b.y0), y1: mapY(b.y1) });
+      for (const r of b.boxes) {
+        this.labelHits.push({ key: p.key, label: true, x0: map(r.x0), x1: map(r.x1), y0: mapY(r.y0), y1: mapY(r.y1) });
+      }
     }
 
     agentBadge(badge, x, y) {
@@ -1854,7 +1860,7 @@
 
       const z = this.cam.zoom;
       this.hit = this.hit.map((h) => ({
-        key: h.key,
+        ...h,
         x0: h.x0 * z + this.cam.ox, x1: h.x1 * z + this.cam.ox,
         y0: h.y0 * z + this.cam.oy, y1: h.y1 * z + this.cam.oy,
       }));
