@@ -358,18 +358,12 @@ class Watcher extends EventEmitter {
       // in the skipped middle, so only the tail decides what is pending.
       // Calls are kept, so a result that lands in the tail still matches.
       delete session.bg;
-      // Stage and names from the head are the oldest values in the file:
-      // set them aside so the tail's own show, then keep the head's only
-      // where the tail had none, for the middle to replace.
-      const headMeta = {};
-      if (c.agent === 'claude') for (const k of CLAUDE_META) { headMeta[k] = session[k]; delete session[k]; }
+      // Stage and names from the head are the oldest values in the file, so
+      // the middle may replace them. A field stops counting as the head's
+      // the moment any later line (tail or live) sets it, whatever its value.
+      if (c.agent === 'claude' && !c.parentId) t.fromHead = new Set(CLAUDE_META.filter((k) => session[k] != null));
       const tail = readBytes(c.file, st.size - TAIL_BYTES, st.size);
       this.feed(t, tail.toString('utf8'), false, true);
-      const fromHead = new Map();
-      for (const k of Object.keys(headMeta)) {
-        if (session[k] == null && headMeta[k] != null) { session[k] = headMeta[k]; fromHead.set(k, headMeta[k]); }
-      }
-      if (c.agent === 'claude') claudeTitle(session);
       // The stage marker and the names may sit only in the skipped middle.
       // The range runs from the line the head cut off to the end of the one
       // the tail dropped, so both edge lines are read whole.
@@ -378,7 +372,8 @@ class Watcher extends EventEmitter {
         const nl = tail.indexOf(0x0a);
         const start = head.lastIndexOf(0x0a) + 1;
         const end = nl === -1 ? st.size - TAIL_BYTES : st.size - TAIL_BYTES + nl + 1;
-        if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0, fromHead });
+        if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0 });
+        else delete t.fromHead;
       }
     }
     this.trackers.set(c.file, t);
@@ -401,10 +396,10 @@ class Watcher extends EventEmitter {
     return true;
   }
 
-  // Reads the skipped middles backwards, newest line first, filling only the
-  // fields the head and tail left empty, so a newer value is never replaced
-  // by an older one. Never touches status or background tasks: the tail
-  // alone decides those. Returns true when a session changed.
+  // Reads the skipped middles backwards, newest line first, filling only
+  // fields that are empty or were set by the head alone, so a newer value is
+  // never replaced by an older one. Never touches status or background
+  // tasks: the tail alone decides those. Returns true when a session changed.
   runBackfills() {
     const { chunk, perFile, perTick } = this.backfillLimits;
     let budget = perTick;
@@ -412,8 +407,8 @@ class Watcher extends EventEmitter {
     for (const [file, job] of this.backfills) {
       if (budget <= 0) break;
       const s = job.t.session;
-      // empty, or still the head's value (the live log hasn't replaced it)
-      const want = () => CLAUDE_META.filter((k) => s[k] == null || (job.fromHead.has(k) && s[k] === job.fromHead.get(k)));
+      // empty, or still only set by the head
+      const want = () => CLAUDE_META.filter((k) => s[k] == null || job.t.fromHead.has(k));
       let stop = this.trackers.get(file) !== job.t || !want().length;
       try {
         // Positions were fixed at open; a file shorter than that was rewritten.
@@ -432,13 +427,13 @@ class Watcher extends EventEmitter {
           job.carry = cut > 0 ? Buffer.from(data.subarray(0, cut - 1)) : from === job.start ? null : Buffer.from(data);
           if (job.carry && job.carry.length > BACKFILL_MAX_LINE) job.carry = null;
           if (from !== job.start && cut === 0) continue;
-          if (this.backfillLines(s, data.subarray(cut), want, job.fromHead)) changed = true;
+          if (this.backfillLines(s, data.subarray(cut), want, job.t.fromHead)) changed = true;
           if (!want().length) stop = true;
         }
       } catch {
         stop = true;
       }
-      if (stop || job.pos <= job.start || job.read >= perFile) this.backfills.delete(file);
+      if (stop || job.pos <= job.start || job.read >= perFile) { this.backfills.delete(file); delete job.t.fromHead; }
     }
     return changed;
   }
@@ -477,6 +472,9 @@ class Watcher extends EventEmitter {
       let d;
       try { d = JSON.parse(line); } catch { continue; }
       try { t.apply(t.session, d); } catch {}
+      // while a backfill may still replace head values: a line that sets a
+      // field makes it newer than anything the middle holds
+      if (t.fromHead && t.fromHead.size) for (const k of Object.keys(extractClaudeMeta(d))) t.fromHead.delete(k);
     }
   }
 
