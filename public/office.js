@@ -1566,6 +1566,7 @@
           c.beginPath(); c.arc(x + 6, y - 2, 2, 0, Math.PI * 2); c.fill();
           c.beginPath(); c.arc(x + 10, y - 7, 3, 0, Math.PI * 2); c.fill();
           this.roundRect(x - 2, y - 26, 32, 16, 8, pal.bubble);
+          box(x - 2, x + 30, y - 26, y - 10);
           for (let i = 0; i < 3; i++) {
             c.fillStyle = col;
             c.globalAlpha = 0.3 + 0.7 * Math.max(0, Math.sin(t * 5 - i * 0.7));
@@ -1575,6 +1576,7 @@
           top = y - 26;
         } else if (st === 'typing') {
           this.roundRect(x - 2, y - 24, 34, 16, 5, col);
+          box(x - 2, x + 32, y - 24, y - 8);
           c.beginPath(); c.moveTo(x + 2, y - 9); c.lineTo(x - 2, y - 3); c.lineTo(x + 8, y - 9); c.fillStyle = col; c.fill();
           const n = Math.floor(t * 4) % 4;
           c.fillStyle = '#fff';
