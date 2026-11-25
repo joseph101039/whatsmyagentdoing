@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
-const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, extractClaudeMeta, claudeTitle, CLAUDE_META } = require('./parsers');
+const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
 
 const HEAD_BYTES = 128 * 1024;
 const TAIL_BYTES = 768 * 1024;
@@ -27,7 +27,7 @@ const TASK_MAX = 200;
 function taskOf(meta) {
   const d = meta && typeof meta === 'object' ? meta.description : null;
   if (typeof d !== 'string' || !d.trim()) return null;
-  return Array.from(d.trim()).slice(0, TASK_MAX).join('');
+  return graphemeCap(d.trim(), TASK_MAX);
 }
 
 const home = os.homedir();
@@ -358,8 +358,18 @@ class Watcher extends EventEmitter {
       // in the skipped middle, so only the tail decides what is pending.
       // Calls are kept, so a result that lands in the tail still matches.
       delete session.bg;
+      // Stage and names from the head are the oldest values in the file:
+      // set them aside so the tail's own show, then keep the head's only
+      // where the tail had none, for the middle to replace.
+      const headMeta = {};
+      if (c.agent === 'claude') for (const k of CLAUDE_META) { headMeta[k] = session[k]; delete session[k]; }
       const tail = readBytes(c.file, st.size - TAIL_BYTES, st.size);
       this.feed(t, tail.toString('utf8'), false, true);
+      const fromHead = new Map();
+      for (const k of Object.keys(headMeta)) {
+        if (session[k] == null && headMeta[k] != null) { session[k] = headMeta[k]; fromHead.set(k, headMeta[k]); }
+      }
+      if (c.agent === 'claude') claudeTitle(session);
       // The stage marker and the names may sit only in the skipped middle.
       // The range runs from the line the head cut off to the end of the one
       // the tail dropped, so both edge lines are read whole.
@@ -368,7 +378,7 @@ class Watcher extends EventEmitter {
         const nl = tail.indexOf(0x0a);
         const start = head.lastIndexOf(0x0a) + 1;
         const end = nl === -1 ? st.size - TAIL_BYTES : st.size - TAIL_BYTES + nl + 1;
-        if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0 });
+        if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0, fromHead });
       }
     }
     this.trackers.set(c.file, t);
@@ -402,7 +412,8 @@ class Watcher extends EventEmitter {
     for (const [file, job] of this.backfills) {
       if (budget <= 0) break;
       const s = job.t.session;
-      const want = () => CLAUDE_META.filter((k) => s[k] == null);
+      // empty, or still the head's value (the live log hasn't replaced it)
+      const want = () => CLAUDE_META.filter((k) => s[k] == null || (job.fromHead.has(k) && s[k] === job.fromHead.get(k)));
       let stop = this.trackers.get(file) !== job.t || !want().length;
       try {
         // Positions were fixed at open; a file shorter than that was rewritten.
@@ -421,7 +432,7 @@ class Watcher extends EventEmitter {
           job.carry = cut > 0 ? Buffer.from(data.subarray(0, cut - 1)) : from === job.start ? null : Buffer.from(data);
           if (job.carry && job.carry.length > BACKFILL_MAX_LINE) job.carry = null;
           if (from !== job.start && cut === 0) continue;
-          if (this.backfillLines(s, data.subarray(cut), want)) changed = true;
+          if (this.backfillLines(s, data.subarray(cut), want, job.fromHead)) changed = true;
           if (!want().length) stop = true;
         }
       } catch {
@@ -432,7 +443,7 @@ class Watcher extends EventEmitter {
     return changed;
   }
 
-  backfillLines(s, data, want) {
+  backfillLines(s, data, want, fromHead) {
     let changed = false;
     let end = data.length;
     while (end > 0) {
@@ -448,7 +459,8 @@ class Watcher extends EventEmitter {
       try { d = JSON.parse(str); } catch { continue; }
       const meta = extractClaudeMeta(d);
       for (const k of need) {
-        if (meta[k] != null) { s[k] = meta[k]; changed = true; }
+        // newest first: the first middle value found for a field is final
+        if (meta[k] != null) { s[k] = meta[k]; fromHead.delete(k); changed = true; }
       }
     }
     if (changed) claudeTitle(s);
