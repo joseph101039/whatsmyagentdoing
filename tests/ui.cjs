@@ -17,15 +17,47 @@ async function screenshot(page, name) {
 const checks=[];
 const check=(name)=>{checks.push(name);console.log('PASS',name)};
 const sessions = [
- {key:'claude:one', id:'one', agent:'claude',project:'claude-project',status:'thinking'},
+ {key:'claude:one', id:'one', agent:'claude',project:'claude-project',status:'thinking',stage:{n:2,total:12,name:'Planning'}},
  {key:'codex:two', id:'two', agent:'codex',project:'codex-project',status:'waiting'},
  {key:'gemini:three', id:'three', agent:'gemini',project:'gemini-project',status:'tool',activity:'Read: index.js'},
  {key:'claude:done', id:'done', agent:'claude',project:'finished-project',status:'done'},
- {key:'codex:sub', id:'sub', agent:'codex',project:'sub-project',status:'thinking',subagent:true},
+ {key:'codex:sub', id:'sub', agent:'codex',project:'sub-project',status:'thinking',subagent:true,task:'修正集字交付文件並重傳 Taiga'},
 ].map(s=>({...s,lastEventAt:Date.now(),turnStartedAt:Date.now()-1000,cwd:'/demo/'+s.project}));
 async function stable(page){
  await page.waitForFunction(()=>typeof office!=='undefined' && office?.framesShown>4);
  await page.evaluate(s=>{window.__events?.close();onData({now:Date.now(),sessions:s})},sessions);
+}
+// Hovers a person, then moves the mouse up over the extra label row and the
+// name tag: the hover (and its tooltip) must hold the whole way.
+async function labelHover(page,key){
+ // only the two labelled people, seated, so nobody walks into the path
+ await page.evaluate(s=>onData({now:Date.now(),sessions:s}),sessions.filter(s=>s.stage||s.task));
+ await page.waitForFunction(()=>office.people.size===2&&[...office.people.values()].every(p=>!p.path.length&&p.mode==='work'),{},{timeout:30000});
+ const box=await page.evaluate(()=>{const r=office.canvas.getBoundingClientRect();return {x:r.left,y:r.top}});
+ const h=await page.evaluate(k=>office.hit.find(x=>x.key===k)||null,key);
+ assert.ok(h,`${key} is drawn`);
+ await page.mouse.move(box.x+(h.x0+h.x1)/2,box.y+h.y1-4);
+ await page.waitForFunction(k=>office.hoverKey===k&&tipKey===k,key);
+ const drawn=await page.evaluate(k=>{
+  const ctx=office.ctx,rects=[];let cur=null;const ob=office.bubble,orr=office.roundRect;
+  office.bubble=function(q,at){cur=q.key;try{return ob.call(this,q,at)}finally{cur=null}};
+  office.roundRect=function(x,y,w,hh,...rest){
+   if(cur===k){const m=ctx.getTransform(),d=office.dpr;rects.push({y:(m.d*y+m.f)/d,h:hh*m.d/d})}
+   return orr.call(this,x,y,w,hh,...rest);
+  };
+  try{office.frame(performance.now())}finally{office.bubble=ob;office.roundRect=orr}
+  return {rects:rects.sort((a,b)=>a.y-b.y),hit:office.hit.find(x=>x.key===k)};
+ },key);
+ const [name,row]=drawn.rects;
+ const x=box.x+(drawn.hit.x0+drawn.hit.x1)/2;
+ const seen=[];
+ for(const y of [row.y+row.h/2,name.y+name.h/2,name.y+3]){
+  await page.mouse.move(x,box.y+y);
+  await page.waitForTimeout(60);
+  seen.push(await page.evaluate(()=>({hover:office.hoverKey,tip:tipKey,shown:document.getElementById('tip').style.display})));
+ }
+ await page.mouse.move(1,1);
+ return {seen,covered:drawn.hit.y0<=name.y};
 }
 async function openSettings(page) {
  if (!(await page.locator('#settingsMenu').getAttribute('open') !== null)) await page.click('#settingsMenu > summary');
@@ -212,6 +244,17 @@ async function drawnLogos(target) {
   });
   assert.deepEqual(hold,{moved:false,pose:'stand',path:1,pinnedMoved:false,leavingMoved:true,resumed:true});
   check('a hovered or pinned walker stops in place and resumes; leaving people are never held');
+  for(const key of ['claude:one','codex:sub']){
+   const r=await labelHover(page,key);
+   assert.deepEqual(r,{seen:Array(3).fill({hover:key,tip:key,shown:'block'}),covered:true},key);
+  }
+  await stable(page);
+  const cards=await page.evaluate(()=>{const f=(k,m)=>card(state.data.sessions.find(s=>s.key===k),Date.now(),m);return {stage:f('claude:one'),list:f('codex:sub'),tip:f('codex:sub','tooltip')}});
+  assert.match(cards.stage,/Stage 2\/12 · Planning/);
+  assert.equal(cards.list.includes('class="task"'),false);
+  assert.match(cards.tip,/<div class="task">Task: 修正集字交付文件並重傳 Taiga<\/div>/);
+  assert.equal(await page.evaluate(()=>OfficeTaskLabel('修正集字交付文件並重傳 Taiga')),'修正集字交…');
+  check('2D: the stage row and a subagent task sit between bubble and name, hover holds across both rows, and only the tooltip shows the full task');
   const chips=await page.evaluate(()=>{
    const n=[...document.querySelectorAll('#summary .chip b')].map(b=>+b.textContent);
    const present=state.data.sessions.filter(s=>s.alive!==false&&(state.showSub||!s.subagent)).length;
@@ -278,6 +321,12 @@ async function drawnLogos(target) {
   await screenshot(page, 'office-3d');
   assert.deepEqual(await drawnLogos(page),['claude','codex','gemini']);
   check('3D renders the same provider badges');
+  for(const key of ['claude:one','codex:sub']){
+   const r=await labelHover(page,key);
+   assert.deepEqual(r,{seen:Array(3).fill({hover:key,tip:key,shown:'block'}),covered:true},key);
+  }
+  await stable(page);
+  check('3D: hover holds from the stage or task row up to the name tag');
   const other=await context.newPage();await other.goto(base);await stable(other);
   await openSettings(page);await page.click('#agentSeg [data-v=codex]');await other.waitForFunction(()=>state.agent==='codex');
   await openSettings(other);await other.click('#agentSeg [data-v=all]');await page.waitForFunction(()=>state.agent==='all');
