@@ -70,6 +70,13 @@ test('F4: wrapped and bracketed markers all read as the same stage', () => {
   assert.equal(stageOf(reply('**[10/10] PR / 推送**：先推 MR')).name, 'PR / 推送');
   assert.deepEqual(brief(stageOf(reply('[1/3] Decompose\n\nFirst, the facts.'))), { n: 1, total: 3, name: 'Decompose' });
   assert.equal(stageOf(reply('[5/12] ' + 'x'.repeat(60))).name.length, 40);
+  // commas are part of a name; only explanations after a separator are cut
+  assert.equal(stageOf(reply('[2/12] Review, Security')).name, 'Review, Security');
+  assert.equal(stageOf(reply('[6/12] Testing 結束，接下來是 Commit。')).name, 'Testing 結束，接下來是 Commit。');
+  // the 40-character cap counts graphemes, so an emoji is never cut in half
+  const emoji = stageOf(reply('[5/12] ' + 'x'.repeat(39) + '👨‍👩‍👧😀')).name;
+  assert.equal(emoji, 'x'.repeat(39) + '👨‍👩‍👧');
+  assert.equal(stageOf(reply('[5/12] ' + 'x'.repeat(39) + '😀😀')).name, 'x'.repeat(39) + '😀');
   const st = stageOf(reply('[2/12] Planning'));
   assert.equal(st.at, T0);
 });
@@ -100,6 +107,15 @@ test('F7: code fences and quotes show markers and renames as examples', () => {
   assert.equal(s.stage || null, null);
   assert.equal(s.suggestedTitle || null, null);
   assert.equal(s.title, null);
+});
+
+test('F7: a fence opened in one text block and closed in a later one hides what is between', () => {
+  const blocks = (...texts) => ({ type: 'assistant', timestamp: iso(T0), message: { stop_reason: 'end_turn', content: texts.map((text) => ({ type: 'text', text })) } });
+  const s = run([blocks('```', '[3/12] Spec Alignment Check\n`/rename t1-fenced`', '```'), blocks('```js\nconst a = 1;', '[4/12] Implementation', 'still code\n```')]);
+  assert.equal(s.stage || null, null);
+  assert.equal(s.title, null);
+  // the fence state does not leak into the next message
+  assert.equal(run([blocks('```\nopen'), reply('[5/12] Review')]).stage.n, 5);
 });
 
 test('F8: a subagent line or an API error does not set the stage or name', () => {
@@ -193,7 +209,7 @@ const written = [];
 test.afterEach(() => { for (const f of written.splice(0)) fs.rmSync(f, { force: true }); });
 
 // head (prompt) · filler · middle · filler past the tail window · tail
-function bigLog(middle, tail, { headPad = 200 * KB, tailPad = 800 * KB } = {}) {
+function bigLog(middle, tail, { headPad = 200 * KB, tailPad = 800 * KB, head = [] } = {}) {
   const id = `big${++seq}`;
   const now = Date.now();
   const ts = (ago) => new Date(now - ago).toISOString();
@@ -207,6 +223,7 @@ function bigLog(middle, tail, { headPad = 200 * KB, tailPad = 800 * KB } = {}) {
   };
   const lines = [
     { type: 'user', timestamp: ts(60_000), cwd: '/p/big', sessionId: id, message: { role: 'user', content: 'hello' } },
+    ...head.map((l) => ({ timestamp: ts(50_000), ...l })),
     ...filler(headPad),
     ...middle.map((l) => ({ timestamp: ts(40_000), ...l })),
     ...filler(tailPad),
@@ -254,6 +271,43 @@ test('F14: the tail keeps its newer stage; the middle fills only what is missing
   assert.equal(s.customTitle, 'my name');
   assert.equal(s.aiTitle, 'Wingscode Taiga issue 2328');
   assert.equal(s.title, 'my name');
+});
+
+test('a newer middle value replaces the head\'s; a tail value is never replaced', () => {
+  const { id } = bigLog(
+    [reply('[1/12] Brainstorming (middle, older)'), { ...custom, customTitle: 'middle older' }, reply('[2/12] Planning'), { ...custom, customTitle: 'middle name' }],
+    [endTurn],
+    { head: [reply('[1/12] Brainstorming'), { ...custom, customTitle: 'head name' }, aiTitle] },
+  );
+  const w = new Watcher({ hours: 24 });
+  w.tick();
+  const s = session(w, id);
+  assert.deepEqual(brief(s.stage), { n: 2, total: 12, name: 'Planning' });
+  assert.equal(s.title, 'middle name');
+  // the head's value stays where the middle has none
+  assert.equal(s.aiTitle, 'Wingscode Taiga issue 2328');
+
+  const tailWins = bigLog(
+    [reply('[2/12] Planning'), { ...custom, customTitle: 'middle name' }],
+    [reply('[1/12] Brainstorming'), { ...custom, customTitle: 'head name' }, endTurn],
+    { head: [reply('[1/12] Brainstorming'), { ...custom, customTitle: 'head name' }] },
+  );
+  const w2 = new Watcher({ hours: 24 });
+  w2.tick();
+  const t = session(w2, tailWins.id);
+  // the tail repeats the head's values: they are the newest, so they stay
+  assert.equal(t.stage.n, 1);
+  assert.equal(t.title, 'head name');
+});
+
+test('a live update to a head-sourced field is not undone by the backfill', () => {
+  const { id, file } = bigLog([reply('[2/12] Planning')], [endTurn], { head: [reply('[1/12] Brainstorming')], tailPad: 1100 * KB });
+  const w = new Watcher({ hours: 24, backfill: { chunk: 16 * KB, perTick: 16 * KB } });
+  w.tick();
+  assert.equal(session(w, id).stage.n, 1);
+  fs.appendFileSync(file, JSON.stringify(reply('[4/12] Implementation', { timestamp: new Date().toISOString() })) + '\n');
+  for (let i = 0; i < 200 && w.backfills.has(file); i++) w.tick();
+  assert.equal(session(w, id).stage.n, 4);
 });
 
 test('the newest of several middle values is the one kept', () => {
