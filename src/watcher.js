@@ -18,6 +18,17 @@ const TAIL_BYTES = 768 * 1024;
 const BACKFILL = { chunk: 1024 * 1024, perFile: 64 * 1024 * 1024, perTick: 16 * 1024 * 1024 };
 // A line longer than this is a tool result, never a reply or a name.
 const BACKFILL_MAX_LINE = 8 * 1024 * 1024;
+const META_MAX_BYTES = 64 * 1024;
+const TASK_MAX = 200;
+
+// What a Claude subagent was sent to do: the `description` its parent gave
+// the Agent call, which Claude Code keeps in agent-<id>.meta.json next to the
+// log. Anything but a non-blank string is no description.
+function taskOf(meta) {
+  const d = meta && typeof meta === 'object' ? meta.description : null;
+  if (typeof d !== 'string' || !d.trim()) return null;
+  return Array.from(d.trim()).slice(0, TASK_MAX).join('');
+}
 
 const home = os.homedir();
 const CLAUDE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects');
@@ -300,7 +311,7 @@ class Watcher extends EventEmitter {
       this.open(c, st);
       return true;
     }
-    let changed = false;
+    let changed = this.loadTask(t);
     if (t.whole && st.mtimeMs !== t.mtime) {
       // legacy single-document session: re-read it whole
       this.trackers.delete(c.file);
@@ -325,6 +336,11 @@ class Watcher extends EventEmitter {
     if (c.agent === 'gemini') session.geminiProject = c.project;
     const apply = { claude: applyClaude, codex: applyCodex, gemini: applyGemini }[c.agent];
     const t = { session, offset: st.size, partial: '', apply, mtime: st.mtimeMs };
+    if (c.agent === 'claude' && c.parentId && c.file.endsWith('.jsonl')) {
+      session.task = null;
+      t.meta = { file: c.file.slice(0, -6) + '.meta.json', mtime: null };
+      this.loadTask(t);
+    }
     if (c.agent === 'gemini' && c.file.endsWith('.json')) {
       t.whole = true;
       try { applyGeminiDocument(session, JSON.parse(readRange(c.file, 0, st.size))); } catch {}
@@ -357,6 +373,22 @@ class Watcher extends EventEmitter {
     }
     this.trackers.set(c.file, t);
     return t;
+  }
+
+  // The meta file can appear after the log, or be half-written when first
+  // read: until it gives a description, stat it each tick and re-read it only
+  // when it changes. Returns true when the task changed.
+  loadTask(t) {
+    if (!t.meta) return false;
+    const st = statSafe(t.meta.file);
+    if (!st || st.mtimeMs === t.meta.mtime) return false;
+    t.meta.mtime = st.mtimeMs;
+    let task = null;
+    try { task = taskOf(JSON.parse(readRange(t.meta.file, 0, Math.min(st.size, META_MAX_BYTES)))); } catch {}
+    if (task) t.meta = null;
+    if (task === t.session.task) return false;
+    t.session.task = task;
+    return true;
   }
 
   // Reads the skipped middles backwards, newest line first, filling only the

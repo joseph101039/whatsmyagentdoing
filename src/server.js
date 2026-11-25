@@ -61,6 +61,8 @@ function view(s, now, { privacy }, deck, procs) {
     title: s.title,
     // the workflow stage a main session last announced; subagents follow theirs
     stage: !s.subagent && s.stage ? { n: s.stage.n, total: s.stage.total, name: s.stage.name || null } : null,
+    // what a subagent was sent to do, in its parent's words
+    task: s.subagent ? s.task || null : null,
     model: s.model,
     status,
     activity: status === 'tool' || status === 'waiting' ? s.activity : null,
@@ -88,6 +90,7 @@ function view(s, now, { privacy }, deck, procs) {
     out.prompt = out.reply = out.title = null;
     // the stage name is the agent's own words; its position is not
     if (out.stage) out.stage.name = null;
+    out.task = null;
     if (out.activity) out.activity = out.activity.split(/[:\s]/)[0];
     // Claude's registry reason is free text that can quote a command
     out.waitingReason = null;
