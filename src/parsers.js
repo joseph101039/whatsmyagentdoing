@@ -171,35 +171,45 @@ function pendingBackground(s, now = Date.now()) {
 }
 
 // Lines of a reply that are prose: fenced code and `>` quotes often show a
-// marker or command as an example rather than say it.
-function proseLines(text) {
+// marker or command as an example rather than say it. A fence can open in
+// one text block of a message and close in a later one, so the caller
+// passes the same state through all of them.
+function proseLines(text, state = { fence: false }) {
   const out = [];
-  let fence = false;
   for (const raw of String(text).split('\n')) {
     const line = raw.trim();
-    if (line.startsWith('```')) { fence = !fence; continue; }
-    if (fence || line.startsWith('>')) continue;
+    if (line.startsWith('```')) { state.fence = !state.fence; continue; }
+    if (state.fence || line.startsWith('>')) continue;
     out.push(line);
   }
   return out;
 }
 
+// The first n user-perceived characters, so an emoji or an accented letter
+// is never cut in half.
+const segmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+function graphemeCap(text, n) {
+  const gs = segmenter ? Array.from(segmenter.segment(text), (x) => x.segment) : Array.from(text);
+  return gs.length > n ? gs.slice(0, n).join('') : text;
+}
+
 // A workflow that prints "[X/N] Stage" at the start of each stage, maybe
 // wrapped in ** / __ / ` and with the name in []. Only a marker at the start
 // of a line counts, so "back to [4/12]" mid-sentence does not. The name ends
-// at the closing wrapper or where the sentence carries on ("— …", ": …").
+// at the closing wrapper or where an explanation starts ("— …", ": …",
+// "(…)"); a comma is part of a name like "Review, Security".
 const STAGE_RE = /^(?:\*\*|__|`)?\[(\d{1,2})\/(\d{1,2})\](?:\*\*|__|`)?[ \t]+(.+)$/;
-const STAGE_NAME_END = /\*\*|__|`|\s[—–-]\s|[:：(（，,。]/;
+const STAGE_NAME_END = /\*\*|__|`|\s[—–-]\s|[:：(（]/;
 
-function findStage(text) {
+function findStage(lines) {
   let hit = null;
-  for (const line of proseLines(text)) {
+  for (const line of lines) {
     const m = line.match(STAGE_RE);
     if (!m) continue;
     const n = Number(m[1]), total = Number(m[2]);
     if (total < 3 || total > 15 || n < 1 || n > total) continue;
     const bracketed = m[3].match(/^\[([^\]\n]+)\]/);
-    const name = (bracketed ? bracketed[1] : m[3].split(STAGE_NAME_END)[0]).replace(/[`*[\]]/g, '').trim().slice(0, 40);
+    const name = graphemeCap((bracketed ? bracketed[1] : m[3].split(STAGE_NAME_END)[0]).replace(/[`*[\]]/g, '').trim(), 40);
     if (name) hit = { n, total, name };
   }
   return hit;
@@ -207,9 +217,9 @@ function findStage(text) {
 
 // A reply that hands you a `/rename NAME` to paste is naming the session.
 // Rule text quoting the pattern (t{number}-…, t2273-xxx, t2078-desc) is not.
-function findRename(text) {
+function findRename(lines) {
   let hit = null;
-  for (const line of proseLines(text)) {
+  for (const line of lines) {
     for (const m of line.matchAll(/`\/rename[ \t]+([^\s`]+)[ \t]*`/g)) {
       const name = m[1];
       if (/[{}<>…]|\.\.\./.test(name) || name === 'xxx' || name.endsWith('-xxx') || name.endsWith('desc')) continue;
@@ -233,14 +243,16 @@ function extractClaudeMeta(d) {
       if (d.isSidechain || d.isApiErrorMessage) return {};
       const blocks = Array.isArray(d.message?.content) ? d.message.content : [];
       const out = {};
+      const fence = { fence: false };
       for (const b of blocks) {
         if (b.type !== 'text' || typeof b.text !== 'string') continue;
-        const stage = findStage(b.text);
+        const lines = proseLines(b.text, fence);
+        const stage = findStage(lines);
         if (stage) {
           const at = Date.parse(d.timestamp);
           out.stage = { ...stage, at: Number.isFinite(at) ? at : null };
         }
-        const name = findRename(b.text);
+        const name = findRename(lines);
         if (name) out.suggestedTitle = name;
       }
       return out;
@@ -580,5 +592,5 @@ function applyGeminiDocument(s, doc) {
 
 module.exports = {
   newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, clean, pendingBackground, BG_MAX_MS,
-  extractClaudeMeta, claudeTitle, CLAUDE_META,
+  extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META,
 };
