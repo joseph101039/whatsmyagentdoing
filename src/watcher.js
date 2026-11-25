@@ -9,10 +9,15 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
-const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument } = require('./parsers');
+const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, extractClaudeMeta, claudeTitle, CLAUDE_META } = require('./parsers');
 
 const HEAD_BYTES = 128 * 1024;
 const TAIL_BYTES = 768 * 1024;
+// The middle a big Claude log skips on open is read backwards later, for the
+// stage and names only, in slices so a burst of huge logs can't stall a tick.
+const BACKFILL = { chunk: 1024 * 1024, perFile: 64 * 1024 * 1024, perTick: 16 * 1024 * 1024 };
+// A line longer than this is a tool result, never a reply or a name.
+const BACKFILL_MAX_LINE = 8 * 1024 * 1024;
 
 const home = os.homedir();
 const CLAUDE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects');
@@ -35,17 +40,32 @@ function statSafe(f) {
   try { return fs.statSync(f); } catch { return null; }
 }
 
-function readRange(file, start, end) {
+function readBytes(file, start, end) {
   const len = Math.max(0, end - start);
-  if (!len) return '';
+  if (!len) return Buffer.alloc(0);
   const fd = fs.openSync(file, 'r');
   try {
     const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, start);
-    return buf.toString('utf8');
+    const n = fs.readSync(fd, buf, 0, len, start);
+    return n < len ? buf.subarray(0, n) : buf;
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readRange(file, start, end) {
+  return readBytes(file, start, end).toString('utf8');
+}
+
+// Cheap byte tests before JSON.parse: only lines that can carry a name or a
+// stage marker are decoded.
+const META_TYPES = ['"type":"custom-title"', '"type":"agent-name"', '"type":"ai-title"'];
+const MARKER = /\/rename|\[\d{1,2}\/\d{1,2}\]/;
+function metaCandidate(line, wantText) {
+  if (META_TYPES.some((k) => line.includes(k))) return line.toString('utf8');
+  if (!wantText || !line.includes('"type":"assistant"') || !line.includes('"type":"text"')) return null;
+  const str = line.toString('utf8');
+  return MARKER.test(str) ? str : null;
 }
 
 function claudeFiles() {
@@ -119,8 +139,10 @@ function codexFiles(sinceMs) {
 }
 
 class Watcher extends EventEmitter {
-  constructor({ hours = 24, interval = 1000 } = {}) {
+  constructor({ hours = 24, interval = 1000, backfill = {} } = {}) {
     super();
+    this.backfillLimits = { ...BACKFILL, ...backfill };
+    this.backfills = new Map(); // file -> job reading a big log's skipped middle
     this.windowMs = hours * 3600 * 1000;
     this.interval = interval;
     this.trackers = new Map(); // file -> { session, offset, partial, apply }
@@ -263,6 +285,8 @@ class Watcher extends EventEmitter {
       if (Math.max(t.session.lastEventAt || 0, t.session.mtime || 0) < since) { this.trackers.delete(file); changed = true; }
     }
 
+    if (this.backfills.size && this.runBackfills()) changed = true;
+
     if (changed) this.emit('change');
   }
 
@@ -311,16 +335,92 @@ class Watcher extends EventEmitter {
       this.feed(t, readRange(c.file, 0, st.size), false);
     } else {
       // Big log: head for metadata (cwd, title, model), tail for current state.
-      this.feed(t, readRange(c.file, 0, HEAD_BYTES), true);
+      const head = readBytes(c.file, 0, HEAD_BYTES);
+      this.feed(t, head.toString('utf8'), true);
       t.partial = '';
       // The head is for metadata only: a task started there may have ended
       // in the skipped middle, so only the tail decides what is pending.
       // Calls are kept, so a result that lands in the tail still matches.
       delete session.bg;
-      this.feed(t, readRange(c.file, st.size - TAIL_BYTES, st.size), false, true);
+      const tail = readBytes(c.file, st.size - TAIL_BYTES, st.size);
+      this.feed(t, tail.toString('utf8'), false, true);
+      // The stage marker and the names may sit only in the skipped middle.
+      // The range runs from the line the head cut off to the end of the one
+      // the tail dropped, so both edge lines are read whole.
+      this.backfills.delete(c.file);
+      if (c.agent === 'claude' && !c.parentId) {
+        const nl = tail.indexOf(0x0a);
+        const start = head.lastIndexOf(0x0a) + 1;
+        const end = nl === -1 ? st.size - TAIL_BYTES : st.size - TAIL_BYTES + nl + 1;
+        if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0 });
+      }
     }
     this.trackers.set(c.file, t);
     return t;
+  }
+
+  // Reads the skipped middles backwards, newest line first, filling only the
+  // fields the head and tail left empty, so a newer value is never replaced
+  // by an older one. Never touches status or background tasks: the tail
+  // alone decides those. Returns true when a session changed.
+  runBackfills() {
+    const { chunk, perFile, perTick } = this.backfillLimits;
+    let budget = perTick;
+    let changed = false;
+    for (const [file, job] of this.backfills) {
+      if (budget <= 0) break;
+      const s = job.t.session;
+      const want = () => CLAUDE_META.filter((k) => s[k] == null);
+      let stop = this.trackers.get(file) !== job.t || !want().length;
+      try {
+        // Positions were fixed at open; a file shorter than that was rewritten.
+        if (!stop && (statSafe(file) || { size: -1 }).size < job.end) stop = true;
+        while (!stop && budget > 0 && job.pos > job.start && job.read < perFile) {
+          const from = Math.max(job.start, job.pos - Math.min(chunk, budget, perFile - job.read));
+          const buf = readBytes(file, from, job.pos);
+          if (buf.length < job.pos - from) { stop = true; break; }
+          budget -= buf.length;
+          job.read += buf.length;
+          job.pos = from;
+          const data = job.carry ? Buffer.concat([buf, job.carry]) : buf;
+          // Bytes before the first newline belong to a line that began in an
+          // earlier chunk; keep them until that chunk is read.
+          const cut = from === job.start ? 0 : data.indexOf(0x0a) + 1;
+          job.carry = cut > 0 ? Buffer.from(data.subarray(0, cut - 1)) : from === job.start ? null : Buffer.from(data);
+          if (job.carry && job.carry.length > BACKFILL_MAX_LINE) job.carry = null;
+          if (from !== job.start && cut === 0) continue;
+          if (this.backfillLines(s, data.subarray(cut), want)) changed = true;
+          if (!want().length) stop = true;
+        }
+      } catch {
+        stop = true;
+      }
+      if (stop || job.pos <= job.start || job.read >= perFile) this.backfills.delete(file);
+    }
+    return changed;
+  }
+
+  backfillLines(s, data, want) {
+    let changed = false;
+    let end = data.length;
+    while (end > 0) {
+      const nl = data.lastIndexOf(0x0a, end - 1);
+      const line = data.subarray(nl + 1, end);
+      end = nl === -1 ? 0 : nl;
+      if (!line.length) continue;
+      const need = want();
+      if (!need.length) break;
+      const str = metaCandidate(line, need.includes('stage') || need.includes('suggestedTitle'));
+      if (!str) continue;
+      let d;
+      try { d = JSON.parse(str); } catch { continue; }
+      const meta = extractClaudeMeta(d);
+      for (const k of need) {
+        if (meta[k] != null) { s[k] = meta[k]; changed = true; }
+      }
+    }
+    if (changed) claudeTitle(s);
+    return changed;
   }
 
   feed(t, chunk, dropLastPartial, dropFirst = false) {
