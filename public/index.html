@@ -125,6 +125,8 @@
   .project { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .time { margin-left: auto; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
   .title { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stage { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .task { color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .status { display: flex; align-items: center; gap: 8px; color: var(--s); font-weight: 600; font-size: 13px; min-width: 0; }
   .status .lbl { white-space: nowrap; flex: none; }
   .status .act { flex: 1 1 auto; color: var(--ink); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
@@ -449,9 +451,15 @@ function spawnedLine(s) {
   return `<div class="spawned">${esc(L.spawnedBy(name))}</div>`;
 }
 
-function card(s, now) {
+// mode 'tooltip': the office's hover card, which also shows a subagent's
+// full task; the list stays compact.
+function card(s, now, mode = 'list') {
   const project = s.project || (s.cwd ? s.cwd : '—');
   const title = s.title && s.title !== project ? `<div class="title" title="${esc(s.title)}">${esc(s.title)}</div>` : '';
+  const g = s.stage;
+  const stageText = g ? `${L.stage} ${g.n}/${g.total}${g.name ? ` · ${g.name}` : ''}` : '';
+  const stage = g ? `<div class="stage" title="${esc(stageText)}">${esc(stageText)}</div>` : '';
+  const task = mode === 'tooltip' && s.task ? `<div class="task">${esc(L.task)}: ${esc(s.task)}</div>` : '';
   const activity = s.status === 'waiting' && s.waitingReason ? s.waitingReason : isWaitingOn(s) ? waitLabel(s) : s.activity;
   const act = activity ? `<span class="act" title="${esc(activity)}">${esc(activity)}</span>` : '';
   const showText = !s.subagent || ACTIVE.has(s.status);
@@ -467,7 +475,7 @@ function card(s, now) {
       <span class="project" title="${esc(s.cwd)}">${esc(project)}</span>
       <span class="time" data-time="${esc(s.key)}">${esc(timeLabel(s, now))}</span>
     </div>
-    ${title}${spawnedLine(s)}
+    ${title}${stage}${task}${spawnedLine(s)}
     <div class="status"><span class="ind"><i></i><i></i><i></i></span><span class="lbl">${esc(L[s.status] || s.status)}</span>${act}</div>
     ${err}${q}${r}
     <div class="foot"><span class="model">${esc((s.model || '') + sub)}</span>${closeButton(s)}<button class="copy" data-copy="${esc(resumeCmd(s))}">${L.copy}</button></div>
@@ -758,7 +766,7 @@ function refreshTip() {
   if (!tipKey) return;
   const s = state.data.sessions.find((x) => x.key === tipKey);
   if (!s) return hideTip();
-  tip.innerHTML = card(s, Date.now() - state.skew);
+  tip.innerHTML = card(s, Date.now() - state.skew, 'tooltip');
   placeTip();
 }
 function hideTip() {

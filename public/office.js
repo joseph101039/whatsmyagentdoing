@@ -16,6 +16,26 @@
   // the door and lie there until their status changes.
   const DROWSY_MS = 30 * 60_000;
 
+  // A subagent's task in about six wide characters: CJK and emoji count one,
+  // everything else half. Cut by grapheme so an emoji or an accented letter
+  // never splits; pill() still caps the drawn width.
+  const TASK_WIDTH = 6;
+  const WIDE = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{2fffd}\u{30000}-\u{3fffd}]|\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+  const graphemes = (t) => (typeof Intl !== 'undefined' && Intl.Segmenter
+    ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(t), (x) => x.segment)
+    : Array.from(t));
+  function taskLabel(text) {
+    const gs = graphemes(String(text || '').replace(/\s+/g, ' ').trim());
+    const width = (g) => (WIDE.test(g) ? 1 : 0.5);
+    if (gs.reduce((n, g) => n + width(g), 0) <= TASK_WIDTH) return gs.join('');
+    let out = '', used = 0;
+    for (const g of gs) {
+      if (used + width(g) > TASK_WIDTH - 0.5) break;
+      out += g; used += width(g);
+    }
+    return out.trimEnd() + '…';
+  }
+
   const SKIN = ['#f3cfb0', '#e5b38f', '#c98d66', '#9a6646', '#6e4630', '#f7dcc7'];
   const HAIR = ['#2a2019', '#4b3020', '#8a4b2a', '#c99a5b', '#1c1c1c', '#8c8c8c', '#a33a2c', '#3d3550'];
   const SHIRT = {
@@ -1098,8 +1118,9 @@
       c.fillRect(h.x - 1, h.y + 0.5, 1.6, 0.7);
       c.fillRect(h.x + 3.4, h.y + 0.5, 1.6, 0.7);
       const top = h.y - 8 * sc;
-      this.hit.push({ key: p.key, x0: h.x - 13, x1: h.x + 34, y0: top - 22, y1: h.y + 20 });
-      return { x: h.x, y: top, act: st.act };
+      const hit = { key: p.key, x0: h.x - 13, x1: h.x + 34, y0: top - 22, y1: h.y + 20 };
+      this.hit.push(hit);
+      return { x: h.x, y: top, act: st.act, hit };
     }
 
     coffeeTable(x, y) {
@@ -1489,10 +1510,14 @@
       c.restore();
 
       const headTop = y + (hy - 8) * sc;
-      this.hit.push({ key: p.key, x0: x - 13, x1: x + 13, y0: headTop - 22, y1: fb.y + 4 });
-      return { x, y: headTop, act: st.act };
+      // bubble() raises y0 to whatever it stacks above the head
+      const hit = { key: p.key, x0: x - 13, x1: x + 13, y0: headTop - 22, y1: fb.y + 4 };
+      this.hit.push(hit);
+      return { x, y: headTop, act: st.act, hit };
     }
 
+    // Draws the status bubble and labels above a head; returns the topmost y
+    // drawn, so the hover area can reach every label.
     bubble(p, at) {
       const c = this.ctx;
       const t = this.t / 1000;
@@ -1603,17 +1628,32 @@
 
       const hover = this.hoverKey === p.key;
       const ring = STATUS_COLOR[st] || STATUS_COLOR.idle;
+      // A fainter row between the bubble and the name, so the two don't read
+      // as one label: a main session's workflow stage, or a subagent's task.
+      const g = s.stage;
+      const row = s.subagent ? (s.task ? taskLabel(s.task) : null)
+        : g ? (g.name ? `${g.n}.${g.name}` : `${g.n}/${g.total}`) : null;
+      if (row) {
+        c.font = font(500, 9);
+        top = pill(row, pal.text, pal.tagBg, top - 11, p.mode === 'work' || hover ? 0.75 : 0.5);
+        c.font = font(600, 10);
+      }
+      let peak;
       if (!s.subagent || hover) {
         pill(this.label(s), pal.text, pal.tagBg, top - 11, p.mode === 'work' || hover ? 1 : 0.7, true, ring);
+        peak = top - 11 - (badge ? 11 : 8);
       } else if (badge) {
         this.agentBadge(badge, x, top - 11);
         c.strokeStyle = ring; c.lineWidth = 2;
         c.beginPath(); c.arc(x, top - 11, 11, 0, Math.PI * 2); c.stroke();
+        peak = top - 23;
       } else {
         c.fillStyle = ring;
         c.beginPath(); c.arc(x, top - 8, 4, 0, Math.PI * 2); c.fill();
+        peak = top - 12;
       }
       c.restore();
+      return peak;
     }
 
     agentBadge(badge, x, y) {
@@ -1778,12 +1818,13 @@
         // Keep labels readable when the room is scaled down for a small window.
         c.save();
         c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-        for (const [p, at] of heads) this.bubble(p, {
-          ...at, x: at.x * this.cam.zoom + this.cam.ox, y: at.y * this.cam.zoom + this.cam.oy,
-        });
+        for (const [p, at] of heads) {
+          const peak = this.bubble(p, { ...at, x: at.x * this.cam.zoom + this.cam.ox, y: at.y * this.cam.zoom + this.cam.oy });
+          at.hit.y0 = Math.min(at.hit.y0, (peak - this.cam.oy) / this.cam.zoom);
+        }
         c.restore();
       } else {
-        for (const [p, at] of heads) this.bubble(p, at);
+        for (const [p, at] of heads) at.hit.y0 = Math.min(at.hit.y0, this.bubble(p, at));
       }
 
       if (this.offDuty > 0) {
@@ -1809,4 +1850,5 @@
   window.Office = Office;
   window.OFFICE_AGENT_BADGES = AGENT_BADGES;
   window.OfficeGrid = Grid;
+  window.OfficeTaskLabel = taskLabel;
 })();
