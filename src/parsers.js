@@ -170,6 +170,36 @@ function pendingBackground(s, now = Date.now()) {
   return n;
 }
 
+// A Claude session that dispatched a local-llm-delegate job gets the job's id
+// back in the result of that call; the watcher links the job's qwen session
+// to this parent, and again from local_job_wait / local_job_result, which
+// the parent calls later (so they often sit in the tail of a big log).
+// Only those tools count: any other tool
+// (a cat of state.json, a grep of the docs) can print a job id too.
+// delegate_local is the dispatch itself; wait/result only poll a job, and a
+// session may poll one it did not start, so the watcher prefers dispatches.
+const QWEN_JOB_TOOLS = /(?:^|__)(delegate_local|local_job_wait|local_job_result)$/;
+function noteQwenCall(s, b) {
+  const m = typeof b.name === 'string' && typeof b.id === 'string' ? b.name.match(QWEN_JOB_TOOLS) : null;
+  if (!m) return;
+  const calls = (s.qwenCalls ||= []);
+  calls.push({ id: b.id, dispatch: m[1] === 'delegate_local' });
+  while (calls.length > 50) calls.shift();
+}
+
+function noteQwenJobs(s, x) {
+  const call = s.qwenCalls && s.qwenCalls.find((c) => c.id === x.tool_use_id);
+  if (!call) return;
+  const txt = typeof x.content === 'string' ? x.content
+    : Array.isArray(x.content) ? x.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n')
+    : '';
+  const m = txt.match(/"job_id"\s*:\s*"(j_\d{8}_[0-9a-f]{8})"/);
+  if (!m) return;
+  const jobs = call.dispatch ? (s.qwenJobs ||= []) : (s.qwenPolled ||= []);
+  if (!jobs.includes(m[1])) jobs.push(m[1]);
+  while (jobs.length > 50) jobs.shift();
+}
+
 // Lines of a reply that are prose: fenced code and `>` quotes often show a
 // marker or command as an example rather than say it. A fence can open in
 // one text block of a message and close in a later one, so the caller
@@ -301,7 +331,7 @@ function applyClaude(s, d) {
       // notice in a preamble; it still ends the task.
       if (d.isMeta) { if (typeof c === 'string') applyNotification(s, c); return; }
       if (Array.isArray(c) && c.some((x) => x.type === 'tool_result')) {
-        for (const x of c) if (x.type === 'tool_result') applyBackgroundResult(s, x, d.toolUseResult, ts);
+        for (const x of c) if (x.type === 'tool_result') { applyBackgroundResult(s, x, d.toolUseResult, ts); noteQwenJobs(s, x); }
         // Tool finished (or you answered its question); model reads the result.
         set(s, 'thinking');
         return;
@@ -335,6 +365,7 @@ function applyClaude(s, d) {
           set(s, m.stop_reason === 'end_turn' || m.stop_reason === 'stop_sequence' ? 'done' : 'typing', null);
         } else if (b.type === 'tool_use') {
           noteBackgroundCall(s, b);
+          noteQwenCall(s, b);
           set(s, WAITING_TOOLS.has(b.name) ? 'waiting' : 'tool', describeClaudeTool(b.name, b.input));
         }
       }
@@ -593,7 +624,79 @@ function applyGeminiDocument(s, doc) {
   applyGemini(s, { $set: doc });
 }
 
+// --------------------------------------------------------------- Qwen Code
+//
+// ~/.qwen/projects/<project>/chats/<sessionId>.jsonl, one record per line.
+// A tool call arrives as a functionCall part and its result as a
+// functionResponse part; a call stays pending until its response lands, so
+// the last pending call names what the agent is doing.
+
+// Calls that wait for you rather than run.
+const QWEN_WAITING_TOOLS = new Set(['ask_user_question', 'exit_plan_mode']);
+
+// Pending calls decide the status: any that waits for you wins, otherwise the
+// last one started names what is running.
+function qwenStatus(s) {
+  const calls = [...s.qwenPending.values()];
+  if (!calls.length) { set(s, 'thinking'); return; }
+  const ask = calls.find((c) => c.ask);
+  if (ask) set(s, 'waiting', ask.desc);
+  else set(s, 'tool', calls[calls.length - 1].desc);
+}
+
+function applyQwen(s, d) {
+  if (!d || typeof d !== 'object' || !d.type) return;
+  if (d.type === 'system') return;
+
+  stamp(s, d.timestamp);
+  if (d.sessionId) s.sessionId = d.sessionId;
+  if (d.cwd && !s.cwdLocked) s.cwd = d.cwd;
+  const model = d.model || d.executionContext?.modelId;
+  if (model) s.model = model;
+
+  const parts = Array.isArray(d.message?.parts) ? d.message.parts : [];
+  if (!s.qwenPending) s.qwenPending = new Map();
+
+  switch (d.type) {
+    case 'user': {
+      const text = clean(parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n'));
+      if (!text) return;
+      if (text.startsWith('/')) s.prompt = text.split(' ')[0];
+      else s.prompt = text;
+      s.reply = null;
+      s.turnStartedAt = d.timestamp ? Date.parse(d.timestamp) : s.turnStartedAt;
+      s.qwenPending.clear();
+      set(s, 'thinking', null);
+      return;
+    }
+    case 'assistant': {
+      for (const p of parts) {
+        const fc = p.functionCall;
+        if (!fc || !fc.id) continue;
+        const ask = QWEN_WAITING_TOOLS.has(fc.name);
+        s.qwenPending.set(fc.id, { ask, desc: ask ? 'Asking you a question' : describeGeminiTool({ name: fc.name, args: fc.args || {} }) });
+      }
+      const text = clean(parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n'));
+      if (text) s.reply = text;
+      if (s.qwenPending.size) qwenStatus(s);
+      else if (text) set(s, 'typing', null);
+      else set(s, 'thinking');
+      return;
+    }
+    case 'tool_result': {
+      for (const p of parts) {
+        const id = p.functionResponse?.id;
+        if (id) s.qwenPending.delete(id);
+      }
+      if (d.toolCallResult?.callId) s.qwenPending.delete(d.toolCallResult.callId);
+      qwenStatus(s);
+      return;
+    }
+  }
+}
+
 module.exports = {
-  newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, clean, pendingBackground, BG_MAX_MS,
+  QWEN_JOB_TOOLS,
+  newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, clean, pendingBackground, BG_MAX_MS,
   extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META,
 };

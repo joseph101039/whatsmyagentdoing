@@ -56,6 +56,9 @@ function view(s, now, { privacy }, deck, procs) {
     sessionId: s.sessionId || null,
     parentId: s.parentId,
     subagent: s.subagent,
+    spawnedBy: s.spawnedBy || null,
+    // a local-llm-delegate job: it ran under its own HOME, so it can't be resumed
+    jobId: s.jobId || null,
     cwd: s.cwd,
     project: s.cwd ? path.basename(s.cwd) : null,
     title: s.title,
@@ -81,13 +84,14 @@ function view(s, now, { privacy }, deck, procs) {
     // null: an agent the feed doesn't cover (Gemini), presence from the logs
     out.alive = typeof s.alive === 'boolean' ? s.alive : null;
     out.pid = s.pid ?? null;
-    out.spawnedBy = s.spawnedBy || null;
     out.waitingReason = s.waitingReason || null;
     // procs: one batched, cached ps lookup for the rows that pass the cheap checks
     out.closable = !!row && out.alive === true && !precheck(row) && canClose(row, procs.get(row.agentPid), now).ok;
   }
   if (privacy) {
     out.prompt = out.reply = out.title = null;
+    // error text can quote a reply, a path or a job's stderr
+    if (out.error) out.error = 'Error';
     // the stage name is the agent's own words; its position is not
     if (out.stage) out.stage.name = null;
     out.task = null;

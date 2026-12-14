@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
-const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
+const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, QWEN_JOB_TOOLS, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
 
 const HEAD_BYTES = 128 * 1024;
 const TAIL_BYTES = 768 * 1024;
@@ -42,6 +42,63 @@ const GEMINI_HOMES = [
   path.join(home, '.cache', '.gemini'),
 ];
 const GEMINI_DIR = path.join(GEMINI_HOMES[0], 'tmp');
+// Qwen Code: ~/.qwen/projects/<project>/chats/*.jsonl. Jobs dispatched by
+// the local-llm-delegate plugin run in their own worktree under
+// <state>/jobs/<jobId>/home/.qwen/projects; the job's request.json names the
+// real repo.
+const QWEN_DIR = path.join(process.env.QWEN_HOME || path.join(home, '.qwen'), 'projects');
+const LLM_STATE_DIR = process.env.LOCAL_LLM_STATE_DIR || path.join(process.env.XDG_STATE_HOME || path.join(home, '.local', 'state'), 'local-llm-delegate');
+const QWEN_JOBS_DIR = path.join(LLM_STATE_DIR, 'jobs');
+// A job's terminal status in its state.json, as the status its session ends
+// in. A cut-off or failed job is reported to the Claude session that started
+// it, so it never lands in "needs you"; a failure keeps its message.
+const JOB_FINAL = { ok: 'done', incomplete: 'interrupted', cancelled: 'interrupted', error: 'interrupted' };
+const JOB_LIVE = new Set(['thinking', 'tool', 'typing', 'waiting']);
+const JOB_STATE_MAX_BYTES = 4 * 1024 * 1024;
+// Looking a job's parent up in whole Claude logs: how often, and how much.
+const QWEN_PARENT_RETRY_MS = 30_000;
+const QWEN_PARENT_MAX_FILE = 64 * 1024 * 1024;
+
+// The Claude session whose delegate_local (or, failing that, local_job_wait /
+// local_job_result) call got this job id back, searched in whole logs: in a
+// long session that call sits in the middle the head/tail read skips.
+// files: [{ id, file }] of Claude logs written since the job started.
+function findQwenParent(jobId, files) {
+  let polled = null;
+  const needle = Buffer.from(jobId);
+  for (const { id, file } of files) {
+    const st = statSafe(file);
+    if (!st || st.size > QWEN_PARENT_MAX_FILE) continue;
+    let buf;
+    try { buf = fs.readFileSync(file); } catch { continue; }
+    const lineAt = (i) => {
+      const a = buf.lastIndexOf(0x0a, i) + 1;
+      let b = buf.indexOf(0x0a, i);
+      if (b === -1) b = buf.length;
+      try { return JSON.parse(buf.subarray(a, b).toString('utf8')); } catch { return null; }
+    };
+    for (let i = buf.indexOf(needle); i !== -1; i = buf.indexOf(needle, i + needle.length)) {
+      const d = lineAt(i);
+      const content = d && d.type === 'user' && Array.isArray(d.message?.content) ? d.message.content : [];
+      for (const x of content) {
+        if (x.type !== 'tool_result' || typeof x.tool_use_id !== 'string') continue;
+        const text = typeof x.content === 'string' ? x.content
+          : Array.isArray(x.content) ? x.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n') : '';
+        const m = text.match(/"job_id"\s*:\s*"(j_\d{8}_[0-9a-f]{8})"/);
+        if (!m || m[1] !== jobId) continue;
+        // the call that produced this result decides whether it counts
+        const at = buf.indexOf(Buffer.from(`"id":"${x.tool_use_id}"`));
+        const u = at === -1 ? null : lineAt(at);
+        const use = u && Array.isArray(u.message?.content) ? u.message.content.find((b) => b.type === 'tool_use' && b.id === x.tool_use_id) : null;
+        const kind = use && typeof use.name === 'string' ? use.name.match(QWEN_JOB_TOOLS) : null;
+        if (!kind) continue;
+        if (kind[1] === 'delegate_local') return id;
+        if (!polled) polled = id;
+      }
+    }
+  }
+  return polled;
+}
 
 function ls(dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
@@ -125,6 +182,32 @@ function geminiFiles() {
   return out;
 }
 
+function qwenChats(projectsDir, extra) {
+  const out = [];
+  for (const proj of ls(projectsDir)) {
+    if (!proj.isDirectory()) continue;
+    const chats = path.join(projectsDir, proj.name, 'chats');
+    for (const e of ls(chats)) {
+      if (e.isFile() && e.name.endsWith('.jsonl') && !e.name.endsWith('.ledger.jsonl')) {
+        out.push({ agent: 'qwen', file: path.join(chats, e.name), id: e.name.slice(0, -6), ...extra });
+      }
+    }
+  }
+  return out;
+}
+
+function qwenFiles(sinceMs) {
+  const out = qwenChats(QWEN_DIR, {});
+  const cutoff = new Date(sinceMs - 86400000);
+  const minDay = `${cutoff.getFullYear()}${String(cutoff.getMonth() + 1).padStart(2, '0')}${String(cutoff.getDate()).padStart(2, '0')}`;
+  for (const job of ls(QWEN_JOBS_DIR)) {
+    // job ids carry their start date (local time): skip days before the window
+    if (!job.isDirectory() || !/^j_\d{8}_[0-9a-f]{8}$/.test(job.name) || job.name.slice(2, 10) < minDay) continue;
+    out.push(...qwenChats(path.join(QWEN_JOBS_DIR, job.name, 'home', '.qwen', 'projects'), { jobId: job.name, jobDir: path.join(QWEN_JOBS_DIR, job.name) }));
+  }
+  return out;
+}
+
 function codexFiles(sinceMs) {
   // sessions/YYYY/MM/DD/rollout-*.jsonl — only walk days inside the window.
   const out = [];
@@ -160,6 +243,7 @@ class Watcher extends EventEmitter {
     this.failed = new Map();   // file -> retry-after time, for logs we couldn't read
     this.codexNames = new Map();
     this.geminiProjects = new Map(); // tmp dir name -> project path
+    this.qwenLinks = new Map(); // job id -> { parent, checkedAt, done }
     this.geminiRegistryMtime = 0;
     this.codexIndexMtime = 0;
     this.lastScan = 0;
@@ -267,7 +351,7 @@ class Watcher extends EventEmitter {
     let scanned = false;
     if (now - this.lastScan > 5000) {
       this.lastScan = now;
-      this.candidates = [...claudeFiles(), ...codexFiles(since), ...geminiFiles()];
+      this.candidates = [...claudeFiles(), ...codexFiles(since), ...geminiFiles(), ...qwenFiles(since)];
       this.cold.clear();
       scanned = true;
     }
@@ -326,7 +410,50 @@ class Watcher extends EventEmitter {
       this.trackers.delete(c.file);
     }
     t.session.mtime = st.mtimeMs;
+    if (this.loadJobState(t)) changed = true;
     return changed;
+  }
+
+  // The job's request names the real repo (the log only knows the worktree)
+  // and, in its first line, the task. Retried each tick until it parses, so
+  // one written after the log, or caught half-written, still lands.
+  loadJobRequest(t) {
+    if (t.job.request === null) return false;
+    const st = statSafe(t.job.request);
+    if (!st || st.size > META_MAX_BYTES) return false;
+    let req;
+    try { req = JSON.parse(readRange(t.job.request, 0, st.size)); } catch { return false; }
+    t.job.request = null;
+    const s = t.session;
+    if (req && typeof req.repo === 'string') { s.cwd = req.repo; s.cwdLocked = true; }
+    if (req && typeof req.instruction === 'string' && req.instruction.trim()) s.task = graphemeCap(req.instruction.trim().split('\n')[0], TASK_MAX);
+    return true;
+  }
+
+  // A delegate job cut off by its budget, a cancel or a crash never logs the
+  // result of its last call; the job's state.json says it is over. Returns
+  // true when the session's status changed.
+  loadJobState(t) {
+    if (!t.job) return false;
+    let changed = this.loadJobRequest(t);
+    const st = statSafe(t.job.file);
+    if (st && st.mtimeMs !== t.job.mtime && st.size <= JOB_STATE_MAX_BYTES) {
+      // the mtime is kept only after a good parse, so a half-read file is retried
+      try {
+        const j = JSON.parse(readRange(t.job.file, 0, st.size));
+        t.job.mtime = st.mtimeMs;
+        t.job.final = JOB_FINAL[j.status] || null;
+        t.job.error = j.status === 'error' && j.error && typeof j.error.message === 'string' ? j.error.message : null;
+      } catch {}
+    }
+    const s = t.session;
+    if (!t.job.final || !JOB_LIVE.has(s.status)) return changed;
+    // a clean finish keeps its last reply on screen as a finished turn
+    s.status = t.job.final;
+    s.activity = null;
+    if (s.qwenPending) s.qwenPending.clear();
+    s.error = t.job.error ? graphemeCap(t.job.error, 120) : null;
+    return true;
   }
 
   open(c, st) {
@@ -334,8 +461,20 @@ class Watcher extends EventEmitter {
     if (c.parentId) { session.parentId = c.parentId; session.subagent = true; }
     session.mtime = st.mtimeMs;
     if (c.agent === 'gemini') session.geminiProject = c.project;
-    const apply = { claude: applyClaude, codex: applyCodex, gemini: applyGemini }[c.agent];
+    const apply = { claude: applyClaude, codex: applyCodex, gemini: applyGemini, qwen: applyQwen }[c.agent];
+    if (c.jobId) {
+      // A dispatched job runs in its own worktree; the request names the real
+      // repo and the first line of the instruction is its task. Read before
+      // the feed so the log's worktree cwd never replaces it.
+      session.jobId = c.jobId;
+      session.subagent = true;
+      session.title = c.jobId;
+    }
     const t = { session, offset: st.size, partial: '', apply, mtime: st.mtimeMs };
+    if (c.jobId) {
+      t.job = { file: path.join(c.jobDir, 'state.json'), mtime: null, final: null, error: null, request: path.join(c.jobDir, 'request.json') };
+      this.loadJobRequest(t);
+    }
     if (c.agent === 'claude' && c.parentId && c.file.endsWith('.jsonl')) {
       session.task = null;
       t.meta = { file: c.file.slice(0, -6) + '.meta.json', mtime: null };
@@ -358,6 +497,8 @@ class Watcher extends EventEmitter {
       // in the skipped middle, so only the tail decides what is pending.
       // Calls are kept, so a result that lands in the tail still matches.
       delete session.bg;
+      // Same for Qwen: a call made in the head was answered in the middle.
+      if (session.qwenPending) session.qwenPending.clear();
       // Stage and names from the head are the oldest values in the file, so
       // the middle may replace them. A field stops counting as the head's
       // the moment any later line (tail or live) sets it, whatever its value.
@@ -376,6 +517,7 @@ class Watcher extends EventEmitter {
         else delete t.fromHead;
       }
     }
+    this.loadJobState(t);
     this.trackers.set(c.file, t);
     return t;
   }
@@ -480,6 +622,18 @@ class Watcher extends EventEmitter {
 
   sessions() {
     const out = [];
+    // A dispatched qwen session belongs to the Claude session whose tool
+    // result queued its job; one pass maps job ids to their parent.
+    const qwenParents = new Map();
+    for (const t of this.trackers.values()) {
+      const s = t.session;
+      if (s.agent === 'claude' && Array.isArray(s.qwenJobs)) for (const id of s.qwenJobs) if (!qwenParents.has(id)) qwenParents.set(id, s.id);
+    }
+    // a session that only polled a job is its parent only when none dispatched it
+    for (const t of this.trackers.values()) {
+      const s = t.session;
+      if (s.agent === 'claude' && Array.isArray(s.qwenPolled)) for (const id of s.qwenPolled) if (!qwenParents.has(id)) qwenParents.set(id, s.id);
+    }
     for (const t of this.trackers.values()) {
       const s = t.session;
       if (s.agent === 'gemini' && !s.cwd && this.geminiProjects.has(s.geminiProject)) {
@@ -494,10 +648,35 @@ class Watcher extends EventEmitter {
         const name = this.codexNames.get(s.id);
         if (name) s.title = name;
       }
+      if (s.agent === 'qwen' && s.jobId && !s.parentId) {
+        const parent = qwenParents.get(s.jobId) || this.searchQwenParent(t, s);
+        if (parent) { s.parentId = parent; s.spawnedBy = 'claude'; }
+      }
       out.push(s);
     }
     return out;
   }
+
+  // Falls back to reading whole Claude logs for a job whose dispatch the
+  // tails did not show. Throttled per job, and given up once the job has
+  // ended and one search after that found nothing (a job started by a
+  // script has no Claude parent at all).
+  searchQwenParent(t, s) {
+    const now = Date.now();
+    let link = this.qwenLinks.get(s.jobId);
+    if (link && (link.parent || link.done)) return link.parent;
+    if (link && now - link.checkedAt < QWEN_PARENT_RETRY_MS) return null;
+    if (!link) { link = { parent: null, checkedAt: 0, done: false }; this.qwenLinks.set(s.jobId, link); }
+    const ended = !!(t.job && t.job.final);
+    const since = (s.startedAt || 0) - 60_000;
+    const files = (this.candidates || [])
+      .filter((c) => c.agent === 'claude' && (statSafe(c.file) || { mtimeMs: 0 }).mtimeMs >= since)
+      .map((c) => ({ id: c.id, file: c.file }));
+    link.parent = findQwenParent(s.jobId, files);
+    link.checkedAt = now;
+    link.done = ended;
+    return link.parent;
+  }
 }
 
-module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR };
+module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, QWEN_JOBS_DIR };

@@ -171,7 +171,7 @@ async function drawnLogos(target) {
   assert.equal(await page.locator('#showAgent').isChecked(),true);
   assert.deepEqual([...new Set(await badges(page))].sort(),['Cl','Cx','G']);
   assert.deepEqual(await drawnLogos(page),['claude','codex','gemini']);
-  assert.equal(await page.locator('#agentLegend img').evaluateAll(imgs=>imgs.length===3&&imgs.every(img=>img.complete&&img.naturalWidth>0)),true);
+  assert.equal(await page.locator('#agentLegend img').evaluateAll(imgs=>imgs.length===4&&imgs.every(img=>img.complete&&img.naturalWidth>0)),true);
   const readable=await page.evaluate(async()=>{const r=await fetch('/assets/agents/codex.svg');const c=document.createElement('canvas');c.width=c.height=20;const x=c.getContext('2d');x.drawImage(OFFICE_AGENT_BADGES.codex.image,0,0,20,20);return {type:r.headers.get('content-type'),px:x.getImageData(10,2,1,1).data[3]>0,url:office.canvas.toDataURL().length>100};});
   assert.deepEqual(readable,{type:'image/svg+xml',px:true,url:true});
   check('all local provider badges load and draw in 2D and the legend; SVG keeps the canvas readable');
@@ -590,6 +590,18 @@ async function drawnLogos(target) {
    }
   }
   check('settings close with Escape/outside click, restore focus, and fit narrow and wide screens in both themes');
+  {
+   const qp=await context.newPage();await qp.goto(base);await stable(qp);
+   const q=await qp.evaluate(()=>{
+    const plain={key:'qwen:q1',agent:'qwen',id:'q1',sessionId:'sid-1',cwd:'/p/q',status:'done',lastEventAt:Date.now(),model:'qwen4'};
+    const job={...plain,key:'qwen:q2',id:'q2',subagent:true,jobId:'j_20261214_0123abcd'};
+    const copies=(s)=>{const d=document.createElement('div');d.innerHTML=card(s,Date.now());return d.querySelectorAll('button.copy').length;};
+    return {cmd:resumeCmd(plain),jobCmd:resumeCmd(job),plainCopy:copies(plain),jobCopy:copies(job),badge:OFFICE_AGENT_BADGES.qwen.image.complete&&OFFICE_AGENT_BADGES.qwen.image.naturalWidth>0};
+   });
+   assert.deepEqual(q,{cmd:"cd '/p/q' && qwen --resume 'sid-1'",jobCmd:'',plainCopy:1,jobCopy:0,badge:true});
+   await qp.close();
+   check('Qwen sessions resume with qwen --resume; delegate jobs get no resume button; the Qwen badge loads');
+  }
   assert.deepEqual(errors,[]);check('no uncaught browser errors');
   console.log('TOTAL',checks.length);
  } finally {

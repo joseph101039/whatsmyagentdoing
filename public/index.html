@@ -23,6 +23,7 @@
     --claude: #c96442;
     --codex: #10a37f;
     --gemini: #4f7cf0;
+    --qwen: #615ced;
     --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
   }
   @media (prefers-color-scheme: dark) {
@@ -269,6 +270,7 @@
               <button data-v="claude"><img class="agent-logo" src="/assets/agents/claude.svg" alt="">Claude</button>
               <button data-v="codex"><img class="agent-logo" src="/assets/agents/codex.svg" alt="">Codex</button>
               <button data-v="gemini"><img class="agent-logo" src="/assets/agents/gemini.svg" alt="">Gemini</button>
+              <button data-v="qwen"><img class="agent-logo" src="/assets/agents/qwen.svg" alt="">Qwen</button>
             </div>
             <div class="setting-toggles">
               <label class="tog"><input type="checkbox" id="showSub"> <span data-t="subagents"></span></label>
@@ -376,7 +378,7 @@ const state = {
 };
 
 const ACTIVE = new Set(['thinking', 'tool', 'typing']);
-const AGENT_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
+const AGENT_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', qwen: 'Qwen' };
 const GROUPS = [
   { key: 'needsYou', match: (s) => s === 'waiting' || s === 'error' },
   { key: 'working', match: (s) => ACTIVE.has(s) },
@@ -425,6 +427,8 @@ function resumeCmd(s) {
   const cd = s.cwd ? `cd ${shq(s.cwd)} && ` : '';
   if (s.agent === 'claude') return `${cd}claude --resume ${shq(s.id)}`;
   if (s.agent === 'gemini') return `${cd}gemini --resume ${shq(s.sessionId || s.id)}`;
+  if (s.agent === 'qwen' && s.jobId) return '';
+  if (s.agent === 'qwen') return `${cd}qwen --resume ${shq(s.sessionId || s.id)}`;
   return `${cd}codex resume ${shq(s.id)}`;
 }
 
@@ -468,6 +472,7 @@ function card(s, now, mode = 'list') {
   const r = showText && s.reply && (!ACTIVE.has(s.status) || isWaitingOn(s)) ? `<div class="r" title="${esc(s.reply)}">${esc(s.reply)}</div>` : '';
   const err = s.error ? `<div class="err">${esc(s.error)}</div>` : '';
   const sub = s.subagent ? ` · ${L.sub}` : '';
+  const cmd = resumeCmd(s);
   return `
   <div class="card${s.subagent ? ' sub' : ''}${state.flash.has(s.key) ? ' flash' : ''}" data-s="${s.status}" data-key="${esc(s.key)}">
     <div class="top">
@@ -478,7 +483,7 @@ function card(s, now, mode = 'list') {
     ${title}${stage}${task}${spawnedLine(s)}
     <div class="status"><span class="ind"><i></i><i></i><i></i></span><span class="lbl">${esc(L[s.status] || s.status)}</span>${act}</div>
     ${err}${q}${r}
-    <div class="foot"><span class="model">${esc((s.model || '') + sub)}</span>${closeButton(s)}<button class="copy" data-copy="${esc(resumeCmd(s))}">${L.copy}</button></div>
+    <div class="foot"><span class="model">${esc((s.model || '') + sub)}</span>${closeButton(s)}${cmd ? `<button class="copy" data-copy="${esc(cmd)}">${L.copy}</button>` : ''}</div>
   </div>`;
 }
 

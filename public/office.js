@@ -42,6 +42,7 @@
     claude: ['#c96442', '#d9825f', '#b4553a', '#e09a72'],
     codex: ['#10a37f', '#2bb38f', '#0d8a6b', '#4cc3a0'],
     gemini: ['#4f7cf0', '#6b8ff5', '#3d66d6', '#8aa6f8'],
+    qwen: ['#615ced', '#7b77f0', '#4c47d6', '#9a97f4'],
   };
   // Flat provider badges (self-drawn SVG), shared by both renderers and the
   // page UI. Same-origin files keep canvas and video capture readable.
@@ -50,6 +51,7 @@
     claude: { label: 'Claude', short: 'Cl', color: '#c96442', logo: '/assets/agents/claude.svg' },
     codex: { label: 'Codex', short: 'Cx', color: '#10a37f', logo: '/assets/agents/codex.svg' },
     gemini: { label: 'Gemini', short: 'G', color: '#4f7cf0', logo: '/assets/agents/gemini.svg' },
+    qwen: { label: 'Qwen', short: 'Q', color: '#615ced', logo: '/assets/agents/qwen.svg' },
   };
   for (const badge of Object.values(AGENT_BADGES)) {
     badge.image = new Image();

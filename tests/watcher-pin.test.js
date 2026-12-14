@@ -11,6 +11,8 @@ const BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'wmad-pin-'));
 process.env.CLAUDE_CONFIG_DIR = path.join(BASE, 'claude');
 process.env.CODEX_HOME = path.join(BASE, 'codex');
 process.env.GEMINI_CLI_HOME = path.join(BASE, 'gemini');
+process.env.QWEN_HOME = path.join(BASE, 'qwen');
+process.env.LOCAL_LLM_STATE_DIR = path.join(BASE, 'llm-state');
 const { Watcher } = require('../src/watcher');
 test.after(() => fs.rmSync(BASE, { recursive: true, force: true }));
 
