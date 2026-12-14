@@ -116,7 +116,18 @@ function pluginParents(root) {
 
 function mergedStatus(row, log) {
   switch (row.state) {
-    case 'waiting': return 'waiting';
+    case 'waiting':
+      // Codex fires PermissionRequest for approvals its auto reviewer
+      // settles too (approvals_reviewer = auto_review, read from the log's
+      // turn_context), and no hook follows until Stop. In such a session
+      // log activity clearly after the request means the reviewer decided;
+      // other sessions (and Claude, where a parallel tool's result can land
+      // while a dialog is open) keep the hook's waiting.
+      if (row.provider === 'codex' && log && log.autoReview === true && LOG_ACTIVE.has(log.status) && log.status !== 'waiting'
+        && (log.lastEventAt || 0) > (Date.parse(row.updatedAt) || 0) + CARRY_SLACK_MS) {
+        return log.status;
+      }
+      return 'waiting';
     case 'error': return 'error';
     case 'done': return 'done';
     case 'ready': return log && log.status === 'done' ? 'done' : 'idle';

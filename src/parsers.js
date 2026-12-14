@@ -395,6 +395,8 @@ function applyCodex(s, d) {
     case 'turn_context':
       if (p.model) s.model = p.model;
       if (p.cwd) s.cwd = p.cwd;
+      // approvals settled by Codex's own reviewer, not by you
+      if (typeof p.approvals_reviewer === 'string') s.autoReview = p.approvals_reviewer === 'auto_review';
       return;
     case 'event_msg':
       switch (p.type) {

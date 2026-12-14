@@ -39,6 +39,30 @@ test('waiting overrides any log status and keeps the log activity', () => {
   assert.equal(s.waitingReason, 'permission prompt');
 });
 
+test('a waiting hook settled by an auto reviewer follows the newer log activity', () => {
+  // Codex auto_review: PermissionRequest at t-10s, then commands keep running
+  const cx = { key: 'codex-c1', provider: 'codex' };
+  const s = one([log({ agent: 'codex', autoReview: true, status: 'tool', activity: 'Shell: npm test', lastEventAt: NOW - 500 })],
+    [row({ ...cx, state: 'waiting', updatedAt: iso(NOW - 10000), waitingReason: 'permission prompt' })]);
+  assert.equal(s.status, 'tool');
+  assert.equal(s.activity, 'Shell: npm test');
+  // still blocked: nothing logged since the request
+  const t = one([log({ agent: 'codex', autoReview: true, status: 'tool', lastEventAt: NOW - 10500 })], [row({ ...cx, state: 'waiting', updatedAt: iso(NOW - 10000) })]);
+  assert.equal(t.status, 'waiting');
+  // a finished or idle log after the request does not clear it
+  const u = one([log({ agent: 'codex', autoReview: true, status: 'done', lastEventAt: NOW - 500 })], [row({ ...cx, state: 'waiting', updatedAt: iso(NOW - 10000) })]);
+  assert.equal(u.status, 'waiting');
+  // without an auto reviewer the prompt is yours: newer output does not clear it
+  const n = one([log({ agent: 'codex', autoReview: false, status: 'tool', lastEventAt: NOW - 500 })], [row({ ...cx, state: 'waiting', updatedAt: iso(NOW - 10000) })]);
+  assert.equal(n.status, 'waiting');
+  // inside the 2 s margin the hook still wins
+  const m = one([log({ agent: 'codex', autoReview: true, status: 'tool', lastEventAt: NOW - 8500 })], [row({ ...cx, state: 'waiting', updatedAt: iso(NOW - 10000) })]);
+  assert.equal(m.status, 'waiting');
+  // Claude keeps the hook's waiting: a parallel tool may log while a dialog is open
+  const v = one([log({ status: 'tool', lastEventAt: NOW - 500 })], [row({ state: 'waiting', updatedAt: iso(NOW - 10000) })]);
+  assert.equal(v.status, 'waiting');
+});
+
 test('error overrides any log status', () => {
   assert.equal(one([log({ status: 'thinking' })], [row({ state: 'error' })]).status, 'error');
 });
