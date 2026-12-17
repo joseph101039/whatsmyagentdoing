@@ -169,3 +169,70 @@ test('server reports feed mode, presence and refuses unguarded closes', async ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the Claude registry is read from the config dir the row names, when it is a safe absolute path', () => {
+  const { canClose: cc } = require('../src/close');
+  const dirs = [];
+  const registry = (pid, dir) => { dirs.push(dir); return 'c1'; };
+  cc(row({ claudeConfigDir: '/Users/x/.claude-acct-b' }), info(CLAUDE), NOW, { registry });
+  assert.equal(dirs.pop(), '/Users/x/.claude-acct-b');
+});
+
+test('claudeRegistry reads <dir>/sessions/<pid>.json and ignores a relative or .. dir', () => {
+  const fs2 = require('node:fs');
+  const os2 = require('node:os');
+  const path2 = require('node:path');
+  const { claudeRegistry } = require('../src/close');
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'wmad-reg-'));
+  try {
+    fs2.mkdirSync(path2.join(dir, 'sessions'));
+    fs2.writeFileSync(path2.join(dir, 'sessions', '4242.json'), JSON.stringify({ sessionId: 'acct-b' }));
+    assert.equal(claudeRegistry(4242, dir), 'acct-b');
+    // unsafe values fall back to this process's own config dir, where there is no such file
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = path2.join(dir, 'other');
+    try {
+      assert.equal(claudeRegistry(4242, 'relative/dir'), undefined);
+      assert.equal(claudeRegistry(4242, `${dir}/../${path2.basename(dir)}`), undefined);
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  } finally {
+    fs2.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('claudeRegistry never follows a link, never blocks on a FIFO, and reads a named dir only when it is trusted', () => {
+  const fs2 = require('node:fs');
+  const os2 = require('node:os');
+  const path2 = require('node:path');
+  const { execFileSync } = require('node:child_process');
+  const { claudeRegistry } = require('../src/close');
+  const root = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'wmad-reg2-'));
+  try {
+    const real = path2.join(root, 'real');
+    fs2.mkdirSync(path2.join(real, 'sessions'), { recursive: true });
+    fs2.writeFileSync(path2.join(real, 'sessions', '11.json'), JSON.stringify({ sessionId: 'real' }));
+    // a registry file that is a link to another session's file
+    fs2.symlinkSync(path2.join(real, 'sessions', '11.json'), path2.join(real, 'sessions', '12.json'));
+    assert.equal(claudeRegistry(12, real), undefined);
+    // a FIFO in place of a registry file: must return at once, not hang
+    execFileSync('mkfifo', [path2.join(real, 'sessions', '13.json')]);
+    assert.equal(claudeRegistry(13, real), undefined);
+    // a sessions dir that is a link
+    const linked = path2.join(root, 'linked');
+    fs2.mkdirSync(linked);
+    fs2.symlinkSync(path2.join(real, 'sessions'), path2.join(linked, 'sessions'));
+    assert.equal(claudeRegistry(11, linked), undefined);
+    // a sessions dir others can write
+    const open = path2.join(root, 'open');
+    fs2.mkdirSync(path2.join(open, 'sessions'), { recursive: true });
+    fs2.writeFileSync(path2.join(open, 'sessions', '11.json'), JSON.stringify({ sessionId: 'planted' }));
+    fs2.chmodSync(path2.join(open, 'sessions'), 0o777);
+    assert.equal(claudeRegistry(11, open), undefined);
+    // the trusted one still reads
+    assert.equal(claudeRegistry(11, real), 'real');
+  } finally {
+    fs2.rmSync(root, { recursive: true, force: true });
+  }
+});

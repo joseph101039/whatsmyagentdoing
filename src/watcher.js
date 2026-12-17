@@ -9,7 +9,9 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, QWEN_JOB_TOOLS, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
+const { T3Store } = require('./t3');
 
 const HEAD_BYTES = 128 * 1024;
 const TAIL_BYTES = 768 * 1024;
@@ -21,6 +23,7 @@ const BACKFILL_MAX_LINE = 8 * 1024 * 1024;
 const META_MAX_BYTES = 64 * 1024;
 const TASK_MAX = 200;
 const QWEN_TITLE_MAX = 200;
+const T3_TITLE_MAX = 200;
 
 // What a Claude subagent was sent to do: the `description` its parent gave
 // the Agent call, which Claude Code keeps in agent-<id>.meta.json next to the
@@ -36,6 +39,11 @@ const CLAUDE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.
 const CODEX_HOME = process.env.CODEX_HOME || path.join(home, '.codex');
 const CODEX_DIR = path.join(CODEX_HOME, 'sessions');
 const CODEX_INDEX = path.join(CODEX_HOME, 'session_index.jsonl');
+// Codex Desktop imports other agents' sessions (Claude conversations) into
+// its own session files; the board hides them.
+const CODEX_IMPORTS = path.join(CODEX_HOME, 'external_agent_session_imports.json');
+// a list this big is not the import index Codex writes; never read it whole
+const CODEX_IMPORTS_MAX_BYTES = 8 * 1024 * 1024;
 // Gemini CLI: ~/.gemini (or $GEMINI_CLI_HOME/.gemini); sandboxed runs on
 // macOS keep their state under ~/.cache/.gemini instead.
 const GEMINI_HOMES = [
@@ -99,6 +107,72 @@ function findQwenParent(jobId, files) {
     }
   }
   return polled;
+}
+
+// A Qwen CLI session writes chats/<id>.runtime.json when its process starts.
+// A pid that is gone — or reused by a newer process — means the session
+// ended without a turn_result (crash, killed terminal…). One batched ps per
+// tick answers it; the result is cached per pid for QWEN_PS_TTL_MS.
+const QWEN_PS_TTL_MS = 5000;
+// The runtime file is written by the process itself, so its own start is at
+// or just before started_at; a pid reused later starts clearly after it.
+const QWEN_START_SLOP_MS = 2000;
+// comm= prints the executable path on macOS: match its basename only
+const QWEN_COMM_RE = /^(node|qwen.*)$/i;
+// macOS pid_max; a larger pid makes ps fail the whole batch ("process id too
+// large"), so such a pid is never queried and counts as gone
+const PID_MAX = 99999;
+const LSTART_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+const LSTART_TIME_RE = /^(\d{1,2}):(\d{2}):(\d{2})$/;
+
+// `ps -o lstart=` prints "Wed Dec 17 10:23:45 2026" in local time.
+function parseLstart(fields) {
+  const mon = LSTART_MONTHS[fields[1]];
+  const time = LSTART_TIME_RE.exec(fields[3]);
+  const year = Number(fields[4]);
+  if (mon === undefined || !time || !Number.isFinite(year)) return NaN;
+  return new Date(year, mon, Number(fields[2]), Number(time[1]), Number(time[2]), Number(time[3])).getTime();
+}
+
+// Returns the ps output as text, or null when the query could not run. ps
+// exits 1 when some or all pids are gone and still prints the rows it found
+// (nothing at all when every pid is gone), so exit status 1 is an answer;
+// a spawn error, a timeout or a signal is none. The C locale keeps lstart in
+// the English form parseLstart reads. Injectable through the Watcher so tests
+// never run a real ps.
+function defaultPsQuery(pids, run = execFileSync) {
+  const valid = pids.filter((p) => p <= PID_MAX);
+  if (!valid.length) return '';
+  try {
+    return run('ps', ['-o', 'pid=,lstart=,comm=', '-p', valid.join(',')], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      timeout: 2000,
+      maxBuffer: 1 << 20,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    if (err && err.status === 1 && !err.code && !err.signal) return typeof err.stdout === 'string' ? err.stdout : '';
+    return null;
+  }
+}
+
+// One batched lookup: pid -> { startAt, comm } parsed from the ps output, or
+// null when the query could not run (this tick then decides nothing).
+function runPsQuery(psQuery, pids) {
+  const out = new Map();
+  if (!pids.length) return out;
+  let text;
+  try { text = psQuery(pids); } catch { return null; }
+  if (text == null) return null;
+  for (const line of String(text).split('\n')) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 6) continue;
+    const pid = Number(f[0]);
+    if (!Number.isInteger(pid)) continue;
+    out.set(pid, { startAt: parseLstart(f.slice(1, 6)), comm: path.basename(f.slice(6).join(' ')) });
+  }
+  return out;
 }
 
 function ls(dir) {
@@ -242,9 +316,29 @@ function codexFiles(sinceMs) {
   return out;
 }
 
+// Makes parent the parent of child unless child already has one, they are
+// the same session, or parent descends from child (a cycle). Returns true
+// when the link was made.
+function linkParent(child, parent, byId) {
+  if (!child || !parent || child.parentId || child.id === parent.id) return false;
+  // walk parent's ancestry to its end, however long; an existing loop above
+  // parent (seen twice) ends the walk too
+  const seen = new Set();
+  for (let p = parent; p && !seen.has(p.id); p = p.parentId ? byId.get(p.parentId) : null) {
+    if (p.parentId === child.id) return false;
+    seen.add(p.id);
+  }
+  child.parentId = parent.id;
+  child.subagent = true;
+  child.spawnedBy = parent.agent;
+  return true;
+}
+
 class Watcher extends EventEmitter {
-  constructor({ hours = 24, interval = 1000, backfill = {} } = {}) {
+  constructor({ hours = 24, interval = 1000, backfill = {}, psQuery = defaultPsQuery, t3 = null } = {}) {
     super();
+    this.psQuery = psQuery;
+    this.t3 = t3 || new T3Store();
     this.backfillLimits = { ...BACKFILL, ...backfill };
     this.backfills = new Map(); // file -> job reading a big log's skipped middle
     this.windowMs = hours * 3600 * 1000;
@@ -254,8 +348,10 @@ class Watcher extends EventEmitter {
     this.codexNames = new Map();
     this.geminiProjects = new Map(); // tmp dir name -> project path
     this.qwenLinks = new Map(); // job id -> { parent, checkedAt, done }
+    this.codexImports = new Set(); // imported_thread_id values to hide
     this.geminiRegistryMtime = 0;
     this.codexIndexMtime = 0;
+    this.codexImportsStamp = null;
     this.lastScan = 0;
     this.candidates = [];
     // Files last seen older than the window: most of the history. They are
@@ -331,6 +427,28 @@ class Watcher extends EventEmitter {
     return true;
   }
 
+  // The import list Codex Desktop keeps for the sessions it imported from
+  // other agents. Re-read only when the file changes; a half-written, broken
+  // or oversized file keeps the previous list instead of revealing
+  // everything, and is tried again on the next tick.
+  loadCodexImports() {
+    const st = statSafe(CODEX_IMPORTS);
+    if (!st || !st.isFile() || st.size > CODEX_IMPORTS_MAX_BYTES) return false;
+    const stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    if (stamp === this.codexImportsStamp) return false;
+    let ids;
+    try {
+      const j = JSON.parse(readRange(CODEX_IMPORTS, 0, st.size));
+      const records = Array.isArray(j?.records) ? j.records : [];
+      ids = new Set(records
+        .map((r) => (r && typeof r.imported_thread_id === 'string' ? r.imported_thread_id : null))
+        .filter(Boolean));
+    } catch { return false; }
+    this.codexImportsStamp = stamp;
+    this.codexImports = ids;
+    return true;
+  }
+
   // ~/.gemini/projects.json maps project paths to the short slugs used as
   // tmp dir names; older versions used sha256(path) instead.
   loadGeminiProjects() {
@@ -356,6 +474,9 @@ class Watcher extends EventEmitter {
     const since = now - this.windowMs;
     let changed = this.loadCodexIndex();
     if (this.loadGeminiProjects()) changed = true;
+    if (this.loadCodexImports()) changed = true;
+    // before the track loop: a Qwen title read may consult the T3 db
+    if (this.t3.read(now)) changed = true;
 
     // Directory walk every 5s; stat known files every tick.
     let scanned = false;
@@ -401,6 +522,7 @@ class Watcher extends EventEmitter {
     }
 
     if (this.backfills.size && this.runBackfills()) changed = true;
+    if (this.loadQwenRuntime(now)) changed = true;
 
     if (changed) this.emit('change');
   }
@@ -502,8 +624,7 @@ class Watcher extends EventEmitter {
       this.loadTask(t);
     }
     if (c.agent === 'qwen') {
-      t.title = { file: c.file.slice(0, -6) + '.title.json', stamp: null };
-      this.loadTitle(t);
+      t.title = { file: c.file.slice(0, -6) + '.title.json', stamp: null, side: null };
     }
     if (c.agent === 'gemini' && c.file.endsWith('.json')) {
       t.whole = true;
@@ -543,8 +664,101 @@ class Watcher extends EventEmitter {
       }
     }
     this.loadJobState(t);
+    // after the feed: the log's custom_title may already have set the title
+    if (t.title) this.loadTitle(t);
     this.trackers.set(c.file, t);
     return t;
+  }
+
+  // This check is the only source that marks a qwen session not alive; when
+  // its evidence goes away (the runtime file rewritten — a `qwen --resume` —
+  // or deleted) the mark is lifted, whatever else decided alive. Returns true
+  // when something changed.
+  liftRuntimeDeath(s) {
+    if (!s.qwenRuntimeDead) return false;
+    s.qwenRuntimeDead = false;
+    if (s.alive === false) delete s.alive;
+    return true;
+  }
+
+  // Qwen CLI sessions: chats/<id>.runtime.json names the pid that started
+  // them. The pid being gone — or a different process now wearing it (its
+  // start later than started_at, or a command that is not node/qwen) — means
+  // the session ended without logging a turn result; the seat frees up.
+  // Re-evaluated only when the runtime file changes, or once the 5 s ps
+  // cache ran out; once dead, dead until the runtime file changes or the log
+  // moves past the verdict (then the old pid decides nothing more until the
+  // file changes). A tick whose ps query could not run, or a row
+  // whose start time cannot be read, decides nothing and retries. Returns
+  // true when some session changed.
+  loadQwenRuntime(now) {
+    let changed = false;
+    const batch = [];
+    for (const [file, t] of this.trackers) {
+      const s = t.session;
+      if (s.agent !== 'qwen') continue;
+      const rtFile = file.slice(0, -6) + '.runtime.json';
+      const st = statSafe(rtFile);
+      if (!st) {
+        if (this.liftRuntimeDeath(s)) changed = true;
+        t.rt = null;
+        continue;
+      }
+      const stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
+      if (t.rt && t.rt.stamp === stamp) {
+        // the log moving on after the verdict means the session is back,
+        // run by a process that did not rewrite the runtime file: its pid
+        // is no longer evidence either way until the file changes
+        if (t.rt.dead && (s.lastEventAt || 0) > t.rt.deadAt) {
+          t.rt.dead = false;
+          t.rt.stale = true;
+          if (this.liftRuntimeDeath(s)) changed = true;
+        }
+        if (t.rt.dead || t.rt.stale || now - t.rt.checkedAt < QWEN_PS_TTL_MS) continue;
+      } else {
+        // a half-written runtime file is retried on the next tick
+        let rt;
+        try { rt = JSON.parse(readRange(rtFile, 0, Math.min(st.size, META_MAX_BYTES))); } catch { continue; }
+        if (!rt || !Number.isInteger(rt.pid) || rt.pid <= 0) continue;
+        t.rt = { stamp, pid: rt.pid, startedAt: typeof rt.started_at === 'number' ? rt.started_at * 1000 : null, dead: false, deadAt: 0, stale: false, checkedAt: 0 };
+        // new evidence: a verdict on the old runtime file no longer applies
+        if (this.liftRuntimeDeath(s)) changed = true;
+      }
+      batch.push(t);
+    }
+    if (!batch.length) return changed;
+    const found = runPsQuery(this.psQuery, batch.map((t) => t.rt.pid));
+    if (found === null) {
+      // ps could not run this tick: no verdicts, the cache brings a retry
+      for (const t of batch) t.rt.checkedAt = now;
+      return changed;
+    }
+    for (const t of batch) {
+      t.rt.checkedAt = now;
+      const got = found.get(t.rt.pid);
+      // a start time ps printed but we cannot read decides nothing
+      if (got && !Number.isFinite(got.startAt)) continue;
+      const same = got && t.rt.startedAt !== null
+        && got.startAt <= t.rt.startedAt + QWEN_START_SLOP_MS && QWEN_COMM_RE.test(got.comm);
+      const s = t.session;
+      if (same) {
+        if (this.liftRuntimeDeath(s)) changed = true; // alive: the clock still applies
+        continue;
+      }
+      t.rt.dead = true;
+      t.rt.deadAt = s.lastEventAt || 0;
+      // leaving the office is a change even for a session already done
+      if (s.alive !== false) changed = true;
+      s.alive = false;
+      s.qwenRuntimeDead = true;
+      if (JOB_LIVE.has(s.status)) {
+        s.status = 'interrupted';
+        s.activity = null;
+        if (s.qwenPending) s.qwenPending.clear();
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   // The meta file can appear after the log, or be half-written when first
@@ -563,7 +777,12 @@ class Watcher extends EventEmitter {
     return true;
   }
 
-  // Observe sidecar updates independently of transcript writes.
+  // Observes sidecar updates independently of transcript writes. The sidecar
+  // holds the current manual or auto name; custom_title records in the log
+  // cover a missing or not-yet-written sidecar. Priority: a manual title,
+  // then the T3 thread's name (when T3 manages the session), then an auto
+  // one; within a source the sidecar (the current state) wins over the log.
+  // Prompt text stays out: the dashboard has its own field for it.
   loadTitle(t) {
     if (!t.title) return false;
     let st;
@@ -572,32 +791,82 @@ class Watcher extends EventEmitter {
     }
     // Qwen replaces the sidecar atomically. Its new inode can share the mtime.
     const stamp = st ? `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}` : null;
-    if (stamp === t.title.stamp) return false;
-    let title = t.session.jobId || null;
-    if (st) {
-      if (!st.isFile()) return false;
-      try {
-        const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
-        const fd = fs.openSync(t.title.file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (stamp !== t.title.stamp) {
+      // A sidecar that is gone counts as none. One that is not a plain file,
+      // too big, unreadable or not (yet) JSON keeps the last name read from
+      // it; either way the log's and T3's names still take part below, and
+      // this version of the file is not read again.
+      if (!st) t.title.side = null;
+      else if (st.isFile()) {
         try {
-          const sidecar = fs.fstatSync(fd);
-          if (!sidecar.isFile() || sidecar.size > META_MAX_BYTES) return false;
-          const buf = Buffer.alloc(sidecar.size);
-          const n = fs.readSync(fd, buf, 0, buf.length, 0);
-          const data = JSON.parse(buf.toString('utf8', 0, n));
-          // Prompt text already has its own field in the dashboard.
-          if (data?.source === 'manual' && typeof data.displayName === 'string' && data.displayName.trim()) {
-            title = data.displayName.slice(0, QWEN_TITLE_MAX).replace(/[\uD800-\uDBFF]$/, '');
+          const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+          const fd = fs.openSync(t.title.file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+          try {
+            const sidecar = fs.fstatSync(fd);
+            if (sidecar.isFile() && sidecar.size <= META_MAX_BYTES) {
+              const buf = Buffer.alloc(sidecar.size);
+              const n = fs.readSync(fd, buf, 0, buf.length, 0);
+              const data = JSON.parse(buf.toString('utf8', 0, n));
+              const name = typeof data?.displayName === 'string' ? data.displayName.trim() : '';
+              const src = data?.source === 'manual' || data?.source === 'auto' ? data.source : null;
+              t.title.side = name && src ? { source: src, name } : null;
+            }
+          } finally {
+            fs.closeSync(fd);
           }
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch { return false; }
+        } catch {}
+      }
+      t.title.stamp = stamp;
     }
-    t.title.stamp = stamp;
+    const side = t.title.side;
+    const qt = t.session.qwenTitle;
+    const manual = (side && side.source === 'manual') ? side.name
+      : (qt && qt.source === 'manual' ? qt.text : null);
+    const t3t = manual ? null : this.t3TitleFor(t.session);
+    const auto = (manual || t3t) ? null : ((side && side.source === 'auto') ? side.name
+      : (qt && qt.source === 'auto' ? qt.text : null));
+    const best = manual || t3t || auto;
+    const title = best ? best.slice(0, QWEN_TITLE_MAX).replace(/[\uD800-\uDBFF]$/, '') : (t.session.jobId || null);
     if (title === t.session.title) return false;
     t.session.title = title;
     return true;
+  }
+
+  // The T3 thread's name for a session, or null: only sessions T3 manages (a
+  // provider row names their native id) get a T3 title. Callers check the
+  // agent's own explicit rename first — that always beats the T3 name.
+  t3TitleFor(s) {
+    const info = this.t3.byNative.get(s.id);
+    if (!info || typeof info.title !== 'string') return null;
+    const t = info.title.trim();
+    return t ? t.slice(0, T3_TITLE_MAX).replace(/[\uD800-\uDBFF]$/, '') : null;
+  }
+
+  // What the T3 state db says about a session (s is a copy made by
+  // sessions(), never a tracked session): its provider thread going
+  // idle after the last logged event ends the turn (the log does not record
+  // it), and a delegate child's parent thread names the parent session that
+  // gives parentId / subagent / spawnedBy. An existing parentId is never
+  // overwritten. Titles are applied by the callers (loadTitle for Qwen, the
+  // sessions() loop for Claude and Codex) because each agent's own renames
+  // take part in the priority differently.
+  applyT3(s, byId) {
+    const info = this.t3.byNative.get(s.id);
+    if (!info) return;
+    // idle only says this turn is over — the session itself is not dead
+    const at = info.updatedAt ? Date.parse(info.updatedAt) : NaN;
+    // an imported thread's row was written when it was imported, which says
+    // nothing about the session's turn
+    const imported = typeof info.threadId === 'string' && info.threadId.startsWith('import:');
+    if (!imported && info.status === 'idle' && Number.isFinite(at) && at >= (s.lastEventAt || 0)
+      && (s.status === 'thinking' || s.status === 'tool' || s.status === 'typing')) {
+      s.status = 'done';
+      s.activity = null;
+    }
+    if (!s.parentId && info.parentThreadId) {
+      const parentNative = this.t3.byThread.get(info.parentThreadId);
+      if (parentNative) linkParent(s, byId.get(parentNative), byId);
+    }
   }
 
   // Reads the skipped middles backwards, newest line first, filling only
@@ -696,8 +965,16 @@ class Watcher extends EventEmitter {
       const s = t.session;
       if (s.agent === 'claude' && Array.isArray(s.qwenPolled)) for (const id of s.qwenPolled) if (!qwenParents.has(id)) qwenParents.set(id, s.id);
     }
+    // Everything the logs decide is written on the tracked sessions; what T3
+    // adds (launcher and delegate parents, its titles, an idle turn's end) is
+    // derived again on every call and goes on copies only, so it disappears
+    // with the T3 data that gave it.
+    const copies = [];
     for (const t of this.trackers.values()) {
       const s = t.session;
+      // Codex Desktop imports of other agents' sessions stay off the board,
+      // and so can never be anyone's parent either
+      if (s.agent === 'codex' && this.codexImports.has(s.id)) continue;
       if (s.agent === 'gemini' && !s.cwd && this.geminiProjects.has(s.geminiProject)) {
         s.cwd = this.geminiProjects.get(s.geminiProject);
       }
@@ -714,7 +991,30 @@ class Watcher extends EventEmitter {
         const parent = qwenParents.get(s.jobId) || this.searchQwenParent(t, s);
         if (parent) { s.parentId = parent; s.spawnedBy = 'claude'; }
       }
-      out.push(s);
+      const c = { ...s };
+      // Without a rename of its own (Codex: /rename; Claude: custom-title —
+      // not an agent name, suggested or AI title, or first line) the T3
+      // thread's name stands in. Qwen's is resolved in loadTitle.
+      if ((c.agent === 'codex' && !this.codexNames.get(c.id)) || (c.agent === 'claude' && !c.customTitle)) {
+        const t3t = this.t3TitleFor(c);
+        if (t3t) c.title = t3t;
+      }
+      copies.push(c);
+    }
+    const byId = new Map(copies.map((c) => [c.id, c]));
+    // A session that opened T3 threads (the t3 MCP, or the CLI in Bash) is
+    // the parent of every session it launched: the launched session's own
+    // log knows nothing of its launcher. An existing parent wins.
+    for (const s of copies) {
+      if (!Array.isArray(s.t3Threads) || !s.t3Threads.length) continue;
+      for (const tid of s.t3Threads) {
+        const nativeId = this.t3.byThread.get(tid);
+        if (nativeId) linkParent(byId.get(nativeId), s, byId);
+      }
+    }
+    for (const c of copies) {
+      this.applyT3(c, byId);
+      out.push(c);
     }
     return out;
   }
@@ -741,4 +1041,4 @@ class Watcher extends EventEmitter {
   }
 }
 
-module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, QWEN_JOBS_DIR };
+module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, QWEN_JOBS_DIR, defaultPsQuery, linkParent };

@@ -61,10 +61,46 @@ function inspectCached(pid, now = Date.now(), run) {
 }
 
 // Claude Code keeps <config>/sessions/<pid>.json for each running process.
-function claudeRegistry(pid) {
-  const file = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions', `${pid}.json`);
+// The config dir is the one the session's hooks ran under (AgentDeck exports
+// it per row: a second account lives in its own dir); a missing, relative or
+// `..`-bearing value falls back to this process's own config dir.
+function claudeConfigDir(dir) {
+  if (typeof dir === 'string' && path.isAbsolute(dir) && !dir.split(/[\\/]/).includes('..')) return dir;
+  return null;
+}
+
+// A sessions dir named by the feed is read only when it is a real directory
+// (not a link) of this user that nobody else can write — the same test
+// AgentDeck applies before reading it.
+function trustedSessionsDir(dir) {
+  let st;
+  try { st = fs.lstatSync(dir); } catch { return false; }
+  if (!st.isDirectory() || (st.mode & 0o022) !== 0) return false;
+  return typeof process.getuid !== 'function' || st.uid === process.getuid();
+}
+
+const REGISTRY_MAX_BYTES = 64 * 1024;
+
+// undefined: no registry file (or none that may be read); null: unreadable.
+function claudeRegistry(pid, configDir) {
+  const named = claudeConfigDir(configDir);
+  const sessions = path.join(named || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+  if (named && !trustedSessionsDir(sessions)) return undefined;
+  const file = path.join(sessions, `${pid}.json`);
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return undefined; }
+  try {
+    // never follow a link, never block on a FIFO, only a plain small file
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > REGISTRY_MAX_BYTES) return undefined;
+      const buf = Buffer.alloc(st.size);
+      text = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch { return undefined; }
   try { return JSON.parse(text).sessionId || null; } catch { return null; }
 }
 
@@ -113,7 +149,7 @@ function canClose(row, info, now = Date.now(), { registry = claudeRegistry } = {
   // Claude keeps a registry file for every running process, so a missing
   // one fails closed. Codex has no equivalent: pid + start time + the
   // executable are the whole identity, re-read by ps just before the kill.
-  if (row.provider === 'claude' && registry(row.agentPid) !== row.sessionId) {
+  if (row.provider === 'claude' && registry(row.agentPid, row.claudeConfigDir) !== row.sessionId) {
     return { ok: false, reason: 'session-mismatch' };
   }
   return { ok: true };
@@ -133,4 +169,4 @@ function closeSession(row, { inspect = inspectPid, kill = process.kill.bind(proc
   return { ok: true };
 }
 
-module.exports = { inspectPid, inspectPids, inspectCached, inspectCachedMany, canClose, closeSession, precheck, isAgentCommand };
+module.exports = { inspectPid, inspectPids, inspectCached, inspectCachedMany, canClose, closeSession, precheck, isAgentCommand, claudeRegistry };

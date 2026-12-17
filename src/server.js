@@ -87,6 +87,10 @@ function view(s, now, { privacy }, deck, procs) {
     out.waitingReason = s.waitingReason || null;
     // procs: one batched, cached ps lookup for the rows that pass the cheap checks
     out.closable = !!row && out.alive === true && !precheck(row) && canClose(row, procs.get(row.agentPid), now).ok;
+  } else if (s.alive === false) {
+    // logs only: a session the logs themselves know has ended (a Qwen CLI
+    // whose process is gone) still leaves its seat
+    out.alive = false;
   }
   if (privacy) {
     out.prompt = out.reply = out.title = null;

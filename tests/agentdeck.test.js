@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { FRESH_MS, loadFeed, FeedSource, pluginParents, mergeSessions } = require('../src/agentdeck');
-const { newSession } = require('../src/parsers');
+const { newSession, applyClaude } = require('../src/parsers');
 
 const NOW = Date.parse('2026-10-25T09:00:00.000Z');
 const iso = (ms) => new Date(ms).toISOString();
@@ -37,6 +37,53 @@ test('waiting overrides any log status and keeps the log activity', () => {
   assert.equal(s.status, 'waiting');
   assert.equal(s.activity, 'Bash: ls');
   assert.equal(s.waitingReason, 'permission prompt');
+});
+
+test('claude assistant lines track the last message id and its first appearance', () => {
+  const s = newSession('claude', 'c1', '/x.jsonl');
+  const say = (offset, id) => applyClaude(s, {
+    type: 'assistant', timestamp: iso(NOW + offset),
+    message: { id, role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
+  });
+  say(1000, 'msg_1');
+  assert.equal(s.lastAssistantId, 'msg_1');
+  assert.equal(s.lastAssistantFirstAt, NOW + 1000);
+  // the same message streamed across lines keeps its first appearance time
+  say(5000, 'msg_1');
+  assert.equal(s.lastAssistantFirstAt, NOW + 1000);
+  // a new message replaces both
+  say(9000, 'msg_2');
+  assert.equal(s.lastAssistantId, 'msg_2');
+  assert.equal(s.lastAssistantFirstAt, NOW + 9000);
+});
+
+test('a Claude permission waiting is cleared only by a newer assistant reply', () => {
+  const hook = { state: 'waiting', updatedAt: iso(NOW - 10000) };
+  const busy = { status: 'tool', activity: 'Bash: ls', lastEventAt: NOW - 500, lastAssistantId: 'msg_9', lastAssistantFirstAt: NOW - 5000 };
+  // a permission-class waiting with an assistant reply first seen after the hook: follow the log
+  const s = one([log(busy)], [row({ ...hook, waitingReason: 'permission prompt' })]);
+  assert.equal(s.status, 'tool');
+  assert.equal(s.activity, 'Bash: ls');
+  // a PermissionRequest event counts even without a waitingReason
+  const e = one([log(busy)], [row({ ...hook, waitingReason: null, event: 'PermissionRequest' })]);
+  assert.equal(e.status, 'tool');
+  // so does a permission-class notificationType
+  const n = one([log(busy)], [row({ ...hook, waitingReason: null, notificationType: 'permission_prompt' })]);
+  assert.equal(n.status, 'tool');
+  // the same message id continuing after the hook does not count: only its first line does
+  const c = one([log({ ...busy, lastAssistantFirstAt: NOW - 11000 })], [row({ ...hook, waitingReason: 'permission prompt' })]);
+  assert.equal(c.status, 'waiting');
+  // no assistant reply after the hook at all
+  const none = one([log({ status: 'tool', lastEventAt: NOW - 500 })], [row({ ...hook, waitingReason: 'permission prompt' })]);
+  assert.equal(none.status, 'waiting');
+  // asks for your input are not permission prompts
+  for (const reason of ['agent_needs_input', 'elicitation', 'input needed']) {
+    const x = one([log(busy)], [row({ ...hook, waitingReason: reason })]);
+    assert.equal(x.status, 'waiting', reason);
+  }
+  // the log not actively working does not clear it
+  assert.equal(one([log({ ...busy, status: 'waiting' })], [row({ ...hook, waitingReason: 'permission prompt' })]).status, 'waiting');
+  assert.equal(one([log({ ...busy, status: 'done' })], [row({ ...hook, waitingReason: 'permission prompt' })]).status, 'waiting');
 });
 
 test('a waiting hook settled by an auto reviewer follows the newer log activity', () => {
@@ -257,4 +304,86 @@ test('feed source re-checks freshness without the file changing', () => {
   assert.deepEqual(src.read(NOW + FRESH_MS + 5000), { ok: false, reason: 'stale' });
   src.isAlive = () => false;
   assert.deepEqual(src.read(NOW), { ok: false, reason: 'app-dead' });
+});
+
+test('an assistant message seen again after another one keeps its first time (A, B, A)', () => {
+  const s = newSession('claude', 'c1', '/x.jsonl');
+  const say = (offset, id) => applyClaude(s, {
+    type: 'assistant', timestamp: iso(NOW + offset),
+    message: { id, role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
+  });
+  say(1000, 'msg_A');
+  say(2000, 'msg_B');
+  say(3000, 'msg_A');
+  assert.equal(s.lastAssistantId, 'msg_A');
+  assert.equal(s.lastAssistantFirstAt, NOW + 1000);
+  // only the newest 50 ids are remembered
+  for (let i = 0; i < 60; i++) say(4000 + i, `m${i}`);
+  assert.equal(s.assistantFirstSeen.size, 50);
+  assert.equal(s.assistantFirstSeen.has('msg_A'), false);
+});
+
+test('a waiting reason decides the kind of wait; event and notification only speak without one', () => {
+  const hook = { state: 'waiting', updatedAt: iso(NOW - 10000) };
+  const busy = { status: 'tool', lastEventAt: NOW - 500, lastAssistantId: 'msg_9', lastAssistantFirstAt: NOW - 5000 };
+  // an input request carried with a stale PermissionRequest event stays waiting
+  for (const reason of ['input needed', 'elicitation']) {
+    assert.equal(one([log(busy)], [row({ ...hook, waitingReason: reason, event: 'PermissionRequest' })]).status, 'waiting', reason);
+    assert.equal(one([log(busy)], [row({ ...hook, waitingReason: reason, notificationType: 'permission_prompt' })]).status, 'waiting', reason);
+  }
+  // an unreadable hook time never clears a wait
+  assert.equal(one([log(busy)], [row({ ...hook, updatedAt: 'garbage', waitingReason: 'permission prompt' })]).status, 'waiting');
+  // the reason as AgentDeck really exports it (ITermFocus.humanizeReason)
+  assert.equal(one([log(busy)], [row({ ...hook, waitingReason: 'needs permission' })]).status, 'tool');
+  for (const reason of ['needs input', 'subagent needs input', 'sandbox request', 'dialog open']) {
+    assert.equal(one([log(busy)], [row({ ...hook, waitingReason: reason, event: 'PermissionRequest' })]).status, 'waiting', reason);
+  }
+});
+
+test('a Codex auto-review carry never clears a wait whose hook time cannot be read', () => {
+  const x = (updatedAt) => one(
+    [{ ...newSession('codex', 'x1', '/x.jsonl'), status: 'tool', lastEventAt: NOW - 500, autoReview: true }],
+    [row({ key: 'codex-x1', provider: 'codex', sessionId: 'x1', state: 'waiting', updatedAt })]);
+  assert.equal(x(iso(NOW - 60000)).status, 'tool');
+  assert.equal(x('garbage').status, 'waiting');
+});
+
+test('a feed row keeps the parent the logs found, and a log-only child finds a parent of another agent', () => {
+  // a Codex child launched by a Claude session through T3
+  const child = { ...newSession('codex', 'x1', '/x.jsonl'), status: 'tool', lastEventAt: NOW - 500, parentId: 'c1', subagent: true, spawnedBy: 'claude' };
+  const out = mergeSessions([log(), child], feed([row(), row({ key: 'codex-x1', provider: 'codex', sessionId: 'x1' })]), new Map(), NOW);
+  const c = out.find((s) => s.id === 'x1');
+  assert.equal(c.parentId, 'c1');
+  assert.equal(c.spawnedBy, 'claude');
+  // a feed row whose log has no parent has none
+  assert.equal(out.find((s) => s.id === 'c1').spawnedBy, null);
+  // log-only: a busy Qwen-less Claude child of a live Codex parent counts while the parent is present
+  const claudeChild = { ...log({ id: 'k1', status: 'tool' }), subagent: true, parentId: 'x9', spawnedBy: 'codex' };
+  const o2 = mergeSessions([claudeChild], feed([row({ key: 'codex-x9', provider: 'codex', sessionId: 'x9' })]), new Map(), NOW);
+  assert.equal(o2.find((s) => s.id === 'k1').alive, undefined);
+});
+
+test('a busy log-only child keeps its seat under a log-only parent of another agent, whatever the order', () => {
+  const qwenParent = { ...newSession('qwen', 'q1', '/q.jsonl'), status: 'thinking', lastEventAt: NOW - 500 };
+  const codexChild = { ...newSession('codex', 'x2', '/x.jsonl'), status: 'tool', lastEventAt: NOW - 500, subagent: true, parentId: 'q1', spawnedBy: 'qwen' };
+  for (const logs of [[codexChild, qwenParent], [qwenParent, codexChild]]) {
+    const out = mergeSessions(logs, feed([row()]), new Map(), NOW);
+    assert.equal(out.find((s) => s.id === 'x2').alive, undefined);
+  }
+  // a parent known to be gone does not hold the seat
+  const goneParent = { ...qwenParent, alive: false };
+  const out = mergeSessions([codexChild, goneParent], feed([row()]), new Map(), NOW);
+  assert.equal(out.find((s) => s.id === 'x2').alive, false);
+});
+
+test('a deep chain of busy log-only subagents settles in any order', () => {
+  const root = { ...newSession('qwen', 'r0', '/r.jsonl'), status: 'thinking', lastEventAt: NOW - 500 };
+  const chain = Array.from({ length: 12 }, (_, i) => ({
+    ...newSession('codex', `k${i + 1}`, '/k.jsonl'), status: 'tool', lastEventAt: NOW - 500,
+    subagent: true, parentId: i ? `k${i}` : 'r0', spawnedBy: i ? 'codex' : 'qwen',
+  }));
+  for (const logs of [[root, ...chain], [...chain].reverse().concat(root)]) {
+    const out = mergeSessions(logs, feed([row()]), new Map(), NOW);
+    for (const c of chain) assert.equal(out.find((s) => s.id === c.id).alive, undefined, c.id);
+  }
 });

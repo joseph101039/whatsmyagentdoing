@@ -14,6 +14,11 @@ const SHARED_DONE_MS = 5 * 60000; // plugin app-server never ends its sessions
 const CARRY_SLACK_MS = 2000;
 const LOG_ACTIVE = new Set(['thinking', 'tool', 'typing', 'waiting']);
 const FEED_AGENTS = new Set(['claude', 'codex']); // the agents AgentDeck has hooks for
+// Waiting causes that a permission dialog settled elsewhere (or never shown)
+// can leave behind; requests for your own input are not among them. The feed
+// exports AgentDeck's human wording ("needs permission"), the hooks' raw
+// values start with it ("permission_prompt", "PermissionRequest").
+const PERMISSION_WAITING_RE = /permission/i;
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
@@ -123,8 +128,28 @@ function mergedStatus(row, log) {
       // log activity clearly after the request means the reviewer decided;
       // other sessions (and Claude, where a parallel tool's result can land
       // while a dialog is open) keep the hook's waiting.
+      // (an unreadable hook time decides nothing: the wait stays)
       if (row.provider === 'codex' && log && log.autoReview === true && LOG_ACTIVE.has(log.status) && log.status !== 'waiting'
-        && (log.lastEventAt || 0) > (Date.parse(row.updatedAt) || 0) + CARRY_SLACK_MS) {
+        && Number.isFinite(Date.parse(row.updatedAt))
+        && (log.lastEventAt || 0) > Date.parse(row.updatedAt) + CARRY_SLACK_MS) {
+        return log.status;
+      }
+      // Claude: a PermissionRequest hook stays "waiting" in the feed even
+      // when the prompt was auto-rejected and the session kept working. A
+      // permission-class request yields once an assistant message the hook
+      // never saw has started replying (its first line after the request);
+      // later lines of the same message do not count, and requests for your
+      // own input keep the waiting.
+      const reason = typeof row.waitingReason === 'string' ? row.waitingReason : '';
+      const notification = typeof row.notificationType === 'string' ? row.notificationType : '';
+      // the reason, when there is one, says what the wait is; a carried
+      // event or notification type only speaks when it is missing
+      const permission = reason ? PERMISSION_WAITING_RE.test(reason)
+        : PERMISSION_WAITING_RE.test(notification) || row.event === 'PermissionRequest';
+      const waitingSince = Date.parse(row.updatedAt);
+      if (row.provider === 'claude' && permission && Number.isFinite(waitingSince) && log
+        && LOG_ACTIVE.has(log.status) && log.status !== 'waiting'
+        && log.lastAssistantFirstAt > waitingSince) {
         return log.status;
       }
       return 'waiting';
@@ -169,27 +194,41 @@ function mergeSessions(logSessions, feed, parents = new Map(), now = Date.now())
     s.deckState = row.state;
     s.pid = row.agentPid ?? null;
     s.waitingReason = row.waitingReason || null;
-    s.spawnedBy = null;
+    // a parent the logs found (a T3 launch, possibly from another agent)
+    // keeps its agent; the plugin's own parent below overrides it
+    s.spawnedBy = log && log.parentId ? log.spawnedBy || null : null;
     if (row.provider === 'codex') {
       const parent = parents.get(row.sessionId) || (typeof row.parentSessionId === 'string' ? row.parentSessionId : null);
       if (parent) { s.parentId = parent; s.subagent = true; s.spawnedBy = 'claude'; }
     }
     out.set(key, s);
   }
+  const busyChildren = [];
   for (const [key, log] of logs) {
     if (out.has(key)) continue;
-    // Agents without AgentDeck hooks (Gemini) keep the log-based presence.
+    // Agents without AgentDeck hooks (Gemini, Qwen) keep the log-based presence.
     if (!FEED_AGENTS.has(log.agent)) { out.set(key, { ...log }); continue; }
     const s = { ...log, alive: false };
-    // Claude's own subagents have no hook session; they count while their
-    // parent is present and they are visibly busy or waiting on a background
-    // task. Presence stays undecided (not true) so the clock-based decay
-    // still retires one that crashed mid-tool and will never log again.
-    if (log.subagent && log.parentId && (LOG_ACTIVE.has(log.status) || pendingBackground(log, now) > 0)) {
-      const parent = out.get(`${log.agent}:${log.parentId}`);
-      if (parent && parent.alive) delete s.alive;
-    }
     out.set(key, s);
+    if (log.subagent && log.parentId && (LOG_ACTIVE.has(log.status) || pendingBackground(log, now) > 0)) busyChildren.push(s);
+  }
+  // Subagents without a hook session of their own (Claude's, or a session a
+  // hookless agent launched) count while their parent is present and they are
+  // visibly busy or waiting on a background task. Presence stays undecided
+  // (not true) so the clock-based decay still retires one that crashed
+  // mid-tool and will never log again. Resolved once every row is in, so the
+  // order of the logs does not matter; a parent whose presence is undecided
+  // (a log-only agent, or a busy subagent itself) counts, one known gone does
+  // not. Repeated until nothing changes, so a chain of any depth settles
+  // (each pass only turns "gone" into "undecided", so it ends).
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const s of busyChildren) {
+      if (s.alive !== false) continue;
+      // the parent may be another agent (a T3 launch): try its agent first
+      const parent = (s.spawnedBy && out.get(`${s.spawnedBy}:${s.parentId}`)) || out.get(`${s.agent}:${s.parentId}`);
+      if (parent && parent !== s && parent.alive !== false) { delete s.alive; changed = true; }
+    }
   }
   return [...out.values()];
 }

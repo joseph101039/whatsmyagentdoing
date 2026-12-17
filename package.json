@@ -43,7 +43,7 @@
   "scripts": {
     "build": "esbuild web/office3d.js --bundle --format=esm --minify --target=es2020 --outfile=public/office3d.js --legal-comments=eof",
     "start": "node bin/cli.js",
-    "test": "node --test tests/*.test.js",
+    "test": "T3CODE_HOME=/nonexistent-t3-home node --test tests/*.test.js",
     "test:ui": "node tests/ui.cjs"
   }
 }

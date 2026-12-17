@@ -38,6 +38,24 @@ function newSession(agent, id, file) {
     turnStartedAt: null,
     lastEventAt: null,
     startedAt: null,
+    // Claude: when each recent assistant message id first appeared, and that
+    // time for the newest line's message; a message streamed across lines —
+    // even interleaved with another — keeps its first line's time.
+    assistantFirstSeen: null,
+    lastAssistantId: null,
+    lastAssistantFirstAt: null,
+    // Qwen: the title from the log's custom_title records, the promptId of
+    // the current turn, the runtime check's death mark, pending tool calls.
+    qwenTitle: null,
+    qwenPromptId: null,
+    qwenRuntimeDead: null,
+    qwenPending: null,
+    // T3: ids of launch calls awaiting their result (the t3 MCP tool and the
+    // `t3 thread start` CLI in Bash), and the thread ids collected from those
+    // results (the watcher links the launched sessions).
+    t3Calls: null,
+    t3BashCalls: null,
+    t3Threads: null,
   };
 }
 
@@ -200,6 +218,83 @@ function noteQwenJobs(s, x) {
   while (jobs.length > 50) jobs.shift();
 }
 
+// Threads opened through T3 Code report their thread id in the result of the
+// launch call; the watcher links every launched session back to the session
+// that launched it. Only the launch tools count — any other tool can print a
+// thread id, so results are matched to a recorded call id, never grepped.
+// Claude and Qwen name the t3 MCP tool in full.
+const T3_LAUNCH_MCP = 'mcp__t3__t3_thread_launch';
+// Codex logs the bare tool name with its MCP namespace beside it
+// (mcp__t3_code_direct inside T3, mcp__t3 outside); a call logged without a
+// namespace (older Codex) is taken by name alone.
+const T3_LAUNCH_CODEX = new Set(['t3_thread_launch', 'delegate_task']);
+const T3_CODEX_NAMESPACE_RE = /^mcp__t3(?:_code_direct)?$/;
+const T3_THREAD_RE = /"threadId"\s*:\s*"([^"]+)"/;
+const T3_CHILD_RE = /"childThreadId"\s*:\s*"([^"]+)"/;
+const T3_MAX_THREADS = 100;
+const ASSISTANT_SEEN_MAX = 50;
+const T3_MAX_CALLS = 50;
+
+function noteT3Launch(s, id) {
+  if (typeof id !== 'string' || !id) return;
+  const calls = (s.t3Calls ||= []);
+  calls.push(id);
+  while (calls.length > T3_MAX_CALLS) calls.shift();
+}
+
+function pushT3Thread(s, id) {
+  if (typeof id !== 'string' || !id) return;
+  const list = (s.t3Threads ||= []);
+  if (list.includes(id)) return;
+  list.push(id);
+  while (list.length > T3_MAX_THREADS) list.shift();
+}
+
+function toolResultText(x) {
+  return typeof x.content === 'string' ? x.content
+    : Array.isArray(x.content) ? x.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n')
+    : '';
+}
+
+// Claude: the tool_result of a recorded t3 MCP launch call.
+function noteT3Result(s, x) {
+  if (!s.t3Calls || typeof x.tool_use_id !== 'string' || !s.t3Calls.includes(x.tool_use_id)) return;
+  const m = toolResultText(x).match(T3_THREAD_RE);
+  if (m) pushT3Thread(s, m[1]);
+}
+
+// Claude also dispatches through the T3 CLI in Bash (the qwen-dispatch
+// skill): `t3 thread start [--wait --json] <project> <message>`, sometimes
+// as ~/.t3/bin/t3. With --json the result is JSON carrying "threadId";
+// without it the CLI prints the id — in either thread id form. `t3 thread
+// send` continues a thread and does not open one. Known limit: a run
+// backgrounded with its output redirected to a file leaves no id in the
+// tool_result, so that launch stays unlinked. The command is matched as
+// text, so one that merely mentions `t3 thread start` (a grep over docs) is
+// recorded too; its output is then searched for a thread id.
+const T3_BASH_START_RE = /(^|[\s;&|/])t3\s+thread\s+start\b/;
+const T3_BARE_ID_RE = /\bmcp:(?:launch:[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/;
+
+function noteT3BashCall(s, b) {
+  if (b.name !== 'Bash' || typeof b.id !== 'string') return;
+  const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
+  if (!T3_BASH_START_RE.test(cmd)) return;
+  const calls = (s.t3BashCalls ||= []);
+  calls.push(b.id);
+  while (calls.length > T3_MAX_CALLS) calls.shift();
+}
+
+// Claude: the tool_result of a recorded `t3 thread start` call — the JSON
+// "threadId" first, the printed id as the fallback.
+function noteT3BashResult(s, x) {
+  if (!s.t3BashCalls || typeof x.tool_use_id !== 'string' || !s.t3BashCalls.includes(x.tool_use_id)) return;
+  const txt = toolResultText(x);
+  const m = txt.match(T3_THREAD_RE);
+  if (m) { pushT3Thread(s, m[1]); return; }
+  const bare = txt.match(T3_BARE_ID_RE);
+  if (bare) pushT3Thread(s, bare[0]);
+}
+
 // Lines of a reply that are prose: fenced code and `>` quotes often show a
 // marker or command as an example rather than say it. A fence can open in
 // one text block of a message and close in a later one, so the caller
@@ -331,7 +426,7 @@ function applyClaude(s, d) {
       // notice in a preamble; it still ends the task.
       if (d.isMeta) { if (typeof c === 'string') applyNotification(s, c); return; }
       if (Array.isArray(c) && c.some((x) => x.type === 'tool_result')) {
-        for (const x of c) if (x.type === 'tool_result') { applyBackgroundResult(s, x, d.toolUseResult, ts); noteQwenJobs(s, x); }
+        for (const x of c) if (x.type === 'tool_result') { applyBackgroundResult(s, x, d.toolUseResult, ts); noteQwenJobs(s, x); noteT3Result(s, x); noteT3BashResult(s, x); }
         // Tool finished (or you answered its question); model reads the result.
         set(s, 'thinking');
         return;
@@ -356,6 +451,19 @@ function applyClaude(s, d) {
     }
     case 'assistant': {
       const m = d.message || {};
+      // The newest assistant message id, kept with the time that id first
+      // appeared: an AgentDeck waiting only yields once a message the hook
+      // never saw has started replying.
+      if (typeof m.id === 'string' && m.id) {
+        const seen = (s.assistantFirstSeen ||= new Map());
+        if (!seen.has(m.id)) {
+          seen.set(m.id, Number.isFinite(ts) ? ts : null);
+          // insertion order: the first key is the oldest
+          while (seen.size > ASSISTANT_SEEN_MAX) seen.delete(seen.keys().next().value);
+        }
+        s.lastAssistantId = m.id;
+        s.lastAssistantFirstAt = seen.get(m.id);
+      }
       if (m.model && m.model !== '<synthetic>') s.model = m.model;
       const blocks = Array.isArray(m.content) ? m.content : [];
       for (const b of blocks) {
@@ -366,6 +474,8 @@ function applyClaude(s, d) {
         } else if (b.type === 'tool_use') {
           noteBackgroundCall(s, b);
           noteQwenCall(s, b);
+          if (b.name === T3_LAUNCH_MCP) noteT3Launch(s, b.id);
+          noteT3BashCall(s, b);
           set(s, WAITING_TOOLS.has(b.name) ? 'waiting' : 'tool', describeClaudeTool(b.name, b.input));
         }
       }
@@ -507,13 +617,25 @@ function applyCodex(s, d) {
         case 'web_search_call': {
           const name = p.name || p.type;
           const waiting = name.startsWith('request_user_input');
+          // A T3 launch or delegation: its output names the child thread.
+          if (p.type === 'function_call' && T3_LAUNCH_CODEX.has(name)
+            && (!('namespace' in p) || (typeof p.namespace === 'string' && T3_CODEX_NAMESPACE_RE.test(p.namespace)))) noteT3Launch(s, p.call_id);
           set(s, waiting ? 'waiting' : 'tool', describeCodexCall(name, p.arguments ?? p.input ?? p.action));
           return;
         }
         case 'function_call_output':
-        case 'custom_tool_call_output':
+        case 'custom_tool_call_output': {
+          // Only outputs of recorded launch calls count; free text quoting a
+          // thread id is ignored.
+          if (p.type === 'function_call_output' && s.t3Calls && typeof p.call_id === 'string' && s.t3Calls.includes(p.call_id)) {
+            const out = typeof p.output === 'string' ? p.output : '';
+            // a delegation names its parent thread too: the child id wins
+            const m = out.match(T3_CHILD_RE) || out.match(T3_THREAD_RE);
+            if (m) pushT3Thread(s, m[1]);
+          }
           set(s, 'thinking');
           return;
+        }
         case 'message':
           if (p.role === 'assistant') {
             s.reply = clean(codexText(p.content)) || s.reply;
@@ -644,9 +766,35 @@ function qwenStatus(s) {
   else set(s, 'tool', calls[calls.length - 1].desc);
 }
 
+// System records that speak for the session: the turn's end (turn_result)
+// and its title (custom_title). They are never stamped — they settle a turn,
+// they are not new activity — and every other subtype is ignored.
+function applyQwenSystem(s, d) {
+  const p = d.systemPayload || {};
+  if (d.subtype === 'custom_title') {
+    if (typeof p.customTitle === 'string' && p.customTitle.trim()) {
+      const source = p.titleSource === 'manual' ? 'manual' : 'auto';
+      // an auto title never replaces a name you gave; a newer manual one does
+      if (source === 'auto' && s.qwenTitle && s.qwenTitle.source === 'manual') return;
+      s.qwenTitle = { text: p.customTitle, source };
+    }
+    return;
+  }
+  if (d.subtype !== 'turn_result') return;
+  const pid = typeof d.promptId === 'string' ? d.promptId : (typeof p.promptId === 'string' ? p.promptId : null);
+  // Only the current turn's result ends it: a cancel landing after the next
+  // prompt belongs to a turn that is long over.
+  if (!pid || pid !== s.qwenPromptId) return;
+  if (s.qwenPending) s.qwenPending.clear();
+  const st = p.state;
+  if (st === 'cancelled') set(s, 'interrupted', null);
+  else if (st === 'failed' || st === 'error') set(s, 'error', null);
+  else set(s, 'done', null);
+}
+
 function applyQwen(s, d) {
   if (!d || typeof d !== 'object' || !d.type) return;
-  if (d.type === 'system') return;
+  if (d.type === 'system') { applyQwenSystem(s, d); return; }
 
   stamp(s, d.timestamp);
   if (d.sessionId) s.sessionId = d.sessionId;
@@ -661,6 +809,9 @@ function applyQwen(s, d) {
     case 'user': {
       const text = clean(parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n'));
       if (!text) return;
+      // The promptId a later turn_result has to match to end this turn; a
+      // prompt without one has no result that can end it.
+      s.qwenPromptId = typeof d.promptId === 'string' ? d.promptId : null;
       if (text.startsWith('/')) s.prompt = text.split(' ')[0];
       else s.prompt = text;
       s.reply = null;
@@ -675,6 +826,9 @@ function applyQwen(s, d) {
         if (!fc || !fc.id) continue;
         const ask = QWEN_WAITING_TOOLS.has(fc.name);
         s.qwenPending.set(fc.id, { ask, desc: ask ? 'Asking you a question' : describeGeminiTool({ name: fc.name, args: fc.args || {} }) });
+        // The t3 MCP arrives wrapped in the generic tool_call: the inner
+        // name is what identifies the launch tool.
+        if (fc.name === 'tool_call' && fc.args && fc.args.name === T3_LAUNCH_MCP) noteT3Launch(s, fc.id);
       }
       const text = clean(parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n'));
       if (text) s.reply = text;
@@ -687,6 +841,13 @@ function applyQwen(s, d) {
       for (const p of parts) {
         const id = p.functionResponse?.id;
         if (id) s.qwenPending.delete(id);
+        // The result of a recorded launch call names the launched thread.
+        const fr = p.functionResponse;
+        if (fr && s.t3Calls && typeof fr.id === 'string' && s.t3Calls.includes(fr.id)) {
+          const out = fr.response && typeof fr.response.output === 'string' ? fr.response.output : '';
+          const m = out.match(T3_THREAD_RE);
+          if (m) pushT3Thread(s, m[1]);
+        }
       }
       if (d.toolCallResult?.callId) s.qwenPending.delete(d.toolCallResult.callId);
       qwenStatus(s);
