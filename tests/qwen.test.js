@@ -690,10 +690,16 @@ test('a finished qwen session with no process or T3 thread to show it running le
   ].map((r) => JSON.stringify(r)).join('\n') + '\n');
   doneLog('untracked-old', 31 * 60000);
   doneLog('untracked-new', 5 * 60000);
+  // a CLI closed mid-turn: the log ends on the user's prompt (typing)
+  fs.writeFileSync(path.join(dir, 'untracked-cut.jsonl'), JSON.stringify({ type: 'user', timestamp: at(40 * 60000), promptId: 'p1', message: { role: 'user', parts: [{ text: 'hi' }] } }) + '\n');
+  // a tool call 40 minutes quiet is still within the board's 45 minutes
+  fs.writeFileSync(path.join(dir, 'untracked-tool.jsonl'), JSON.stringify({ type: 'assistant', timestamp: at(40 * 60000), message: { role: 'model', parts: [{ functionCall: { id: 'a', name: 'run_shell_command', args: { command: 'x' } } }] } }) + '\n');
   const w = new Watcher({ psQuery: () => '' });
   w.tick();
   const s = (id) => w.sessions().find((x) => x.id === id);
   assert.equal(s('untracked-old').status, 'done');
   assert.equal(s('untracked-old').alive, false);
   assert.notEqual(s('untracked-new').alive, false);
+  assert.equal(s('untracked-cut').alive, false);
+  assert.notEqual(s('untracked-tool').alive, false);
 });

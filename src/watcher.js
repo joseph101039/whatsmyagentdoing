@@ -1040,14 +1040,20 @@ class Watcher extends EventEmitter {
   // neither, the log's quiet time decides. A new turn moves the log past
   // both, and this is derived again on the next call, so it comes back.
   qwenWithoutProcess(c, now) {
-    if (!QWEN_ENDED.has(c.status)) return false;
     const info = this.t3.byNative.get(c.id);
     const imported = info && typeof info.threadId === 'string' && info.threadId.startsWith('import:');
     if (info && !imported) {
       const at = info.updatedAt ? Date.parse(info.updatedAt) : NaN;
-      return info.status === 'idle' && Number.isFinite(at) && at >= (c.lastEventAt || 0);
+      return QWEN_ENDED.has(c.status) && info.status === 'idle'
+        && Number.isFinite(at) && at >= (c.lastEventAt || 0);
     }
-    return now - (c.lastEventAt || 0) > QWEN_UNTRACKED_LEAVE_MS;
+    // the status the board shows after its own decay (server.js view())
+    // must be a finished one: a CLI closed mid-turn ends on typing
+    const quiet = now - (c.lastEventAt || 0);
+    if (quiet <= QWEN_UNTRACKED_LEAVE_MS) return false;
+    if (QWEN_ENDED.has(c.status) || c.status === 'typing' || c.status === 'thinking') return true;
+    if (c.status === 'tool') return quiet > 45 * 60_000;
+    return quiet > 2 * 3600_000;
   }
 
   // Falls back to reading whole Claude logs for a job whose dispatch the
