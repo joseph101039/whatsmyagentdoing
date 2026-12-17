@@ -109,6 +109,81 @@ test('a qwen chat is found and its ledger file is ignored', () => {
   assert.equal(qs[0].cwd, '/p/demo');
 });
 
+test('a qwen chat loads its manual title and detects sidecar-only renames', () => {
+  const dir = path.join(BASE, 'qwen', 'projects', '-p-rename', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'rename.jsonl'), JSON.stringify({
+    type: 'user', timestamp: now(), message: { parts: [{ text: 'first prompt' }] },
+  }) + '\n');
+  const sidecar = path.join(dir, 'rename.title.json');
+  const start = Date.now();
+  const setTitle = (displayName, source, offset) => {
+    const at = new Date(start + offset);
+    const pending = sidecar + '.tmp';
+    fs.writeFileSync(pending, JSON.stringify({ version: 1, displayName, source, updatedAt: at.toISOString() }));
+    fs.utimesSync(pending, at, at);
+    fs.renameSync(pending, sidecar);
+  };
+
+  setTitle('TG-2604', 'manual', -4000);
+  const w = new Watcher();
+  let changes = 0;
+  w.on('change', () => changes++);
+  const session = () => w.sessions().find((s) => s.id === 'rename');
+  w.tick();
+  assert.equal(session().title, 'TG-2604');
+
+  setTitle('第二個名稱', 'manual', -4000);
+  w.tick();
+  assert.equal(session().title, '第二個名稱');
+  assert.equal(changes, 2);
+
+  fs.writeFileSync(sidecar, '{');
+  w.tick();
+  assert.equal(session().title, '第二個名稱');
+  assert.equal(changes, 2);
+
+  setTitle('first prompt', 'prompt', -2000);
+  w.tick();
+  assert.equal(session().title, null);
+  assert.equal(session().prompt, 'first prompt');
+  assert.equal(changes, 3);
+
+  const longTitle = 'x'.repeat(199) + '🤖 and more';
+  setTitle(longTitle, 'manual', -2000);
+  w.tick();
+  assert.equal(session().title, 'x'.repeat(199));
+  assert.equal(changes, 4);
+
+  fs.unlinkSync(sidecar);
+  w.tick();
+  assert.equal(session().title, null);
+  assert.equal(changes, 5);
+});
+
+test('a qwen chat disappears when its transcript is deleted before the next scan', () => {
+  const dir = path.join(BASE, 'qwen', 'projects', '-p-deleted', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'deleted.jsonl');
+  const line = JSON.stringify({ type: 'user', timestamp: now(), message: { parts: [{ text: 'hello' }] } }) + '\n';
+  fs.writeFileSync(file, line);
+  fs.writeFileSync(path.join(dir, 'retained.jsonl'), line);
+  fs.writeFileSync(path.join(dir, 'deleted.title.json'), JSON.stringify({ source: 'manual', displayName: 'old title' }));
+
+  const w = new Watcher();
+  let changes = 0;
+  w.on('change', () => changes++);
+  w.tick();
+  const has = (id) => w.sessions().some((s) => s.id === id);
+  assert.ok(has('deleted'));
+  fs.unlinkSync(file);
+  w.lastScan = 0;
+  w.tick();
+  assert.equal(has('deleted'), false);
+  assert.ok(has('retained'));
+  assert.equal(changes, 2);
+});
+
 test('a dispatched job session links back to the claude session that queued it', () => {
   const jobId = `j_${DAY}_0123abcd`;
   const jobDir = path.join(BASE, 'llm-state', 'jobs', jobId);

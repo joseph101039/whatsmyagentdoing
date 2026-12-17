@@ -20,6 +20,7 @@ const BACKFILL = { chunk: 1024 * 1024, perFile: 64 * 1024 * 1024, perTick: 16 * 
 const BACKFILL_MAX_LINE = 8 * 1024 * 1024;
 const META_MAX_BYTES = 64 * 1024;
 const TASK_MAX = 200;
+const QWEN_TITLE_MAX = 200;
 
 // What a Claude subagent was sent to do: the `description` its parent gave
 // the Agent call, which Claude Code keeps in agent-<id>.meta.json next to the
@@ -106,6 +107,15 @@ function ls(dir) {
 
 function statSafe(f) {
   try { return fs.statSync(f); } catch { return null; }
+}
+
+function pathMissing(err) {
+  return err.code === 'ENOENT' || err.code === 'ENOTDIR';
+}
+
+function fileMissing(file) {
+  try { fs.statSync(file); } catch (err) { return pathMissing(err); }
+  return false;
 }
 
 function readBytes(file, start, end) {
@@ -365,13 +375,23 @@ class Watcher extends EventEmitter {
       if (!scanned && !pinned && this.cold.has(c.file)) continue;
       try {
         if (this.track(c, pinned ? -Infinity : since)) changed = true;
-      } catch {
-        this.failed.set(c.file, now + 60000);
-        this.trackers.delete(c.file);
+      } catch (err) {
+        if (c.agent === 'qwen' && pathMissing(err)) {
+          if (this.trackers.delete(c.file)) changed = true;
+        } else {
+          this.failed.set(c.file, now + 60000);
+          this.trackers.delete(c.file);
+        }
       }
     }
 
     for (const [file, t] of this.trackers) {
+      // Deleted Qwen logs disappear from candidates at the next scan.
+      if (scanned && t.session.agent === 'qwen' && fileMissing(file)) {
+        this.trackers.delete(file);
+        changed = true;
+        continue;
+      }
       if (this.pinned.has(`${t.session.agent}:${t.session.id}`)) continue;
       // Same test as track() uses to open: a file whose last event is old
       // but that was written recently (Claude appends untimestamped metadata
@@ -396,6 +416,7 @@ class Watcher extends EventEmitter {
       return true;
     }
     let changed = this.loadTask(t);
+    if (this.loadTitle(t)) changed = true;
     if (t.whole && st.mtimeMs !== t.mtime) {
       // legacy single-document session: re-read it whole
       this.trackers.delete(c.file);
@@ -480,6 +501,10 @@ class Watcher extends EventEmitter {
       t.meta = { file: c.file.slice(0, -6) + '.meta.json', mtime: null };
       this.loadTask(t);
     }
+    if (c.agent === 'qwen') {
+      t.title = { file: c.file.slice(0, -6) + '.title.json', stamp: null };
+      this.loadTitle(t);
+    }
     if (c.agent === 'gemini' && c.file.endsWith('.json')) {
       t.whole = true;
       try { applyGeminiDocument(session, JSON.parse(readRange(c.file, 0, st.size))); } catch {}
@@ -535,6 +560,43 @@ class Watcher extends EventEmitter {
     if (task) t.meta = null;
     if (task === t.session.task) return false;
     t.session.task = task;
+    return true;
+  }
+
+  // Observe sidecar updates independently of transcript writes.
+  loadTitle(t) {
+    if (!t.title) return false;
+    let st;
+    try { st = fs.lstatSync(t.title.file); } catch (err) {
+      if (!pathMissing(err)) return false;
+    }
+    // Qwen replaces the sidecar atomically. Its new inode can share the mtime.
+    const stamp = st ? `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}` : null;
+    if (stamp === t.title.stamp) return false;
+    let title = t.session.jobId || null;
+    if (st) {
+      if (!st.isFile()) return false;
+      try {
+        const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+        const fd = fs.openSync(t.title.file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+        try {
+          const sidecar = fs.fstatSync(fd);
+          if (!sidecar.isFile() || sidecar.size > META_MAX_BYTES) return false;
+          const buf = Buffer.alloc(sidecar.size);
+          const n = fs.readSync(fd, buf, 0, buf.length, 0);
+          const data = JSON.parse(buf.toString('utf8', 0, n));
+          // Prompt text already has its own field in the dashboard.
+          if (data?.source === 'manual' && typeof data.displayName === 'string' && data.displayName.trim()) {
+            title = data.displayName.slice(0, QWEN_TITLE_MAX).replace(/[\uD800-\uDBFF]$/, '');
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch { return false; }
+    }
+    t.title.stamp = stamp;
+    if (title === t.session.title) return false;
+    t.session.title = title;
     return true;
   }
 
