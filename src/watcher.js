@@ -117,6 +117,10 @@ const QWEN_PS_TTL_MS = 5000;
 // The runtime file is written by the process itself, so its own start is at
 // or just before started_at; a pid reused later starts clearly after it.
 const QWEN_START_SLOP_MS = 2000;
+// a finished qwen session with no process or T3 thread to show it running
+// leaves the office after this much quiet
+const QWEN_UNTRACKED_LEAVE_MS = 30 * 60_000;
+const QWEN_ENDED = new Set(['done', 'idle', 'interrupted']);
 // comm= prints the executable path on macOS: match its basename only
 const QWEN_COMM_RE = /^(node|qwen.*)$/i;
 // macOS pid_max; a larger pid makes ps fail the whole batch ("process id too
@@ -970,8 +974,15 @@ class Watcher extends EventEmitter {
     // derived again on every call and goes on copies only, so it disappears
     // with the T3 data that gave it.
     const copies = [];
-    for (const t of this.trackers.values()) {
+    // qwen sessions whose runtime file names a process not known dead (a
+    // file not read yet counts too: no verdict before the first look)
+    const runningQwen = new Set();
+    for (const [file, t] of this.trackers) {
       const s = t.session;
+      if (s.agent === 'qwen' && !s.jobId) {
+        const rt = t.rt === undefined ? statSafe(file.slice(0, -6) + '.runtime.json') : t.rt;
+        if (rt && !rt.dead && !rt.stale) runningQwen.add(s.id);
+      }
       // Codex Desktop imports of other agents' sessions stay off the board,
       // and so can never be anyone's parent either
       if (s.agent === 'codex' && this.codexImports.has(s.id)) continue;
@@ -1012,11 +1023,31 @@ class Watcher extends EventEmitter {
         if (nativeId) linkParent(byId.get(nativeId), s, byId);
       }
     }
+    const now = Date.now();
     for (const c of copies) {
       this.applyT3(c, byId);
+      if (c.agent === 'qwen' && !c.jobId && c.alive !== false && !runningQwen.has(c.id)
+        && this.qwenWithoutProcess(c, now)) c.alive = false;
       out.push(c);
     }
     return out;
+  }
+
+  // A finished qwen session that nothing shows running leaves the office.
+  // Only CLI runs write a runtime file (its pid decides in loadQwenRuntime);
+  // a T3-launched thread has no process of its own, so its provider thread
+  // going idle after the last logged event means nobody is working it. With
+  // neither, the log's quiet time decides. A new turn moves the log past
+  // both, and this is derived again on the next call, so it comes back.
+  qwenWithoutProcess(c, now) {
+    if (!QWEN_ENDED.has(c.status)) return false;
+    const info = this.t3.byNative.get(c.id);
+    const imported = info && typeof info.threadId === 'string' && info.threadId.startsWith('import:');
+    if (info && !imported) {
+      const at = info.updatedAt ? Date.parse(info.updatedAt) : NaN;
+      return info.status === 'idle' && Number.isFinite(at) && at >= (c.lastEventAt || 0);
+    }
+    return now - (c.lastEventAt || 0) > QWEN_UNTRACKED_LEAVE_MS;
   }
 
   // Falls back to reading whole Claude logs for a job whose dispatch the

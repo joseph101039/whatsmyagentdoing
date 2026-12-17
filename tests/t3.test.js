@@ -436,9 +436,11 @@ dbTest('an idle T3 provider thread newer than the log ends the turn; a stale or 
   w.tick();
   const st = (id) => w.sessions().find((x) => x.id === id);
   // the provider went idle after the last logged event: the turn is over,
-  // but the session itself is not marked dead
+  // and with no qwen process of its own (no runtime file) nothing runs it
   assert.equal(st(idTool).status, 'done');
-  assert.notEqual(st(idTool).alive, false);
+  assert.equal(st(idTool).alive, false);
+  assert.notEqual(st(idStale).alive, false);
+  assert.notEqual(st(idActive).alive, false);
   // the idle is older than the last logged event: it says nothing
   assert.equal(st(idStale).status, 'tool');
   // the provider is still active
@@ -727,4 +729,39 @@ dbTest('the store waits for a busy db through a pragma every node:sqlite release
   const ro = new DatabaseSync(file, { readOnly: true });
   ro.exec('PRAGMA busy_timeout = 1000');
   ro.close();
+});
+
+dbTest('an idle T3 qwen thread whose own process still runs keeps its seat; a new turn brings a left one back', () => {
+  const home = path.join(BASE, 't3-idle-rt');
+  const idRt = uid();
+  const idBack = uid();
+  const T0 = Date.now() - 60000;
+  const done = (id) => qwenLog(id, [
+    { type: 'user', timestamp: new Date(T0).toISOString(), promptId: 'p1', message: { role: 'user', parts: [{ text: 'hi' }] } },
+    { type: 'system', timestamp: new Date(T0).toISOString(), subtype: 'turn_result', promptId: 'p1', systemPayload: { promptId: 'p1', state: 'completed' } },
+  ], 'idle-rt');
+  done(idRt);
+  done(idBack);
+  const started = Date.now() - 120000;
+  fs.writeFileSync(path.join(BASE, 'qwen', 'projects', 'idle-rt', 'chats', `${idRt}.runtime.json`), JSON.stringify({ pid: 97531, started_at: started / 1000 }));
+  const d = new Date(started - 500);
+  const ls = `${d.toDateString().slice(0, 10)} ${d.toTimeString().slice(0, 8)} ${d.getFullYear()}`;
+  const { db, file } = openT3(home);
+  addThread(db, 'mcp:r1', 'rt');
+  addThread(db, 'mcp:r2', 'back');
+  addProvider(db, 'mcp:r1', 'qwen', idRt, { status: 'idle', updatedAt: new Date(T0 + 1000).toISOString() });
+  addProvider(db, 'mcp:r2', 'qwen', idBack, { status: 'idle', updatedAt: new Date(T0 + 1000).toISOString() });
+  db.close();
+  touch(file);
+  const w = new Watcher({ t3: new T3Store({ home, intervalMs: 0 }), psQuery: () => `97531 ${ls} /opt/homebrew/bin/node\n` });
+  w.tick();
+  const st = (id) => w.sessions().find((x) => x.id === id);
+  // its CLI process is alive: an idle T3 thread does not send it away
+  assert.notEqual(st(idRt).alive, false);
+  assert.equal(st(idBack).alive, false);
+  // a new turn after the idle: back in the office
+  fs.appendFileSync(path.join(BASE, 'qwen', 'projects', 'idle-rt', 'chats', `${idBack}.jsonl`),
+    JSON.stringify({ type: 'user', timestamp: now(), promptId: 'p2', message: { role: 'user', parts: [{ text: 'again' }] } }) + '\n');
+  w.tick();
+  assert.notEqual(st(idBack).alive, false);
 });

@@ -679,3 +679,21 @@ test('a watcher in the tests reads the T3 db under the test dir, never the real 
   const w = new Watcher();
   assert.ok(w.t3.file.startsWith(BASE), w.t3.file);
 });
+
+test('a finished qwen session with no process or T3 thread to show it running leaves after 30 minutes', () => {
+  const dir = path.join(BASE, 'qwen', 'projects', 'untracked', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (ms) => new Date(Date.now() - ms).toISOString();
+  const doneLog = (id, ago) => fs.writeFileSync(path.join(dir, `${id}.jsonl`), [
+    { type: 'user', timestamp: at(ago), promptId: 'p1', message: { role: 'user', parts: [{ text: 'hi' }] } },
+    { type: 'system', timestamp: at(ago), subtype: 'turn_result', promptId: 'p1', systemPayload: { promptId: 'p1', state: 'completed' } },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  doneLog('untracked-old', 31 * 60000);
+  doneLog('untracked-new', 5 * 60000);
+  const w = new Watcher({ psQuery: () => '' });
+  w.tick();
+  const s = (id) => w.sessions().find((x) => x.id === id);
+  assert.equal(s('untracked-old').status, 'done');
+  assert.equal(s('untracked-old').alive, false);
+  assert.notEqual(s('untracked-new').alive, false);
+});
