@@ -897,6 +897,7 @@ function applyQwen(s, d) {
 
 // Calls that wait for you rather than run.
 const MUSE_WAITING_TOOLS = new Set(['request_user_input']);
+const MUSE_TASK_ENDS = new Set(['completed', 'failed', 'cancelled']);
 // T3 Code puts a note about the sender in front of a prompt it relays.
 const T3_PROMPT_NOTE_RE = /^\s*\[T3 Code:[^\]]*\]\s*/;
 
@@ -956,7 +957,8 @@ function applyMuseRun(s, runId, e, ts) {
     s.museRunOver = false;
     clearMuseTurn(s);
     if (typeof e.prompt === 'string') {
-      s.prompt = musePrompt(e.prompt);
+      // a turn Muse starts itself, woken by a background command, has none
+      s.prompt = musePrompt(e.prompt) || s.prompt;
       if (!s.museFirstPrompt) s.museFirstPrompt = promptKey(e.prompt);
       // a subagent's prompt is a form: its Objective is what it was sent to do
       const objective = s.subagent && !s.task ? e.prompt.match(/^Objective:[ \t]*(\S.*)$/m) : null;
@@ -1029,6 +1031,11 @@ function applyMuse(s, d) {
     return;
   }
   const e = p.event || p.record || {};
+  // A command Muse moved to the background: its call returns with the task
+  // still pending, and the task ends later, often after the turn that started
+  // it. So this comes before the check on the run below.
+  if (p.kind === 'tool_batch_effect' && e.kind === 'terminal' && e.outcome?.task_completion?.kind === 'pending') trackBackground(s, e.task_id, ts);
+  if (p.kind === 'task' && MUSE_TASK_ENDS.has(e.kind)) endBackground(s, e.task_id);
   // A record of another run — the previous turn's end, or an approval of its,
   // landing late — says nothing about this turn, nor does one that lands
   // after its own run ended.

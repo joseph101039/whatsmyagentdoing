@@ -178,6 +178,22 @@ test('what lands after a run ended does not reopen it', () => {
   assert.equal(feed(s, run('started', { prompt: 'y' }, { id: 'run-2' })).status, 'thinking');
 });
 
+test('a command left running in the background holds the finished turn until it ends', () => {
+  const id = crypto.randomUUID();
+  const task = (kind) => rec({ kind: 'task', run_id: RUN, task_id: 't1', event: { kind, task_id: 't1' } });
+  const dir = museLog(id, [meta(), run('started', { prompt: 'build it' }), calls(call('a', 'bash', { command: 'make' })), task('started'),
+    rec({ kind: 'tool_batch_effect', run_id: RUN, record: { kind: 'terminal', call_id: 'a', task_id: 't1', outcome: { kind: 'completed', task_completion: { kind: 'pending' } } } }),
+    run('tool_result_batch_committed', { results: [] }), run('assistant_message_committed', { text: 'running' }), run('terminal', { terminal: 'completed' })], { lock: lockFor(3701) });
+  const w = new Watcher({ psQuery: allAlive });
+  const row = () => { w.tick(); const s = snapshot(w, {}).sessions.find((x) => x.id === id); return [s.status, s.bgTasks ?? 0, s.prompt]; };
+  assert.deepEqual(row(), ['tool', 1, 'build it']);
+  // Muse wakes itself up with an empty prompt; the task ends under its old run
+  append(dir, run('started', { prompt: '' }, { id: 'run-2' }));
+  assert.deepEqual(row(), ['thinking', 0, 'build it']);
+  append(dir, task('cancelled'), run('terminal', { terminal: 'completed' }, { id: 'run-2' }));
+  assert.deepEqual(row(), ['done', 0, 'build it']);
+});
+
 test('the prompt drops what T3 Code puts around it', () => {
   const s = feed(muse(), run('started', { prompt: '<runtime_info>You run in T3 Code.</runtime_info>\n[T3 Code: the agent in T3 thread "mcp:1" sent this message, not the user.]\n\nadd a test' }));
   assert.equal(s.prompt, 'add a test');

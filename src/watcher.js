@@ -71,7 +71,8 @@ const MUSE_OLD_SCAN_MS = 60_000;
 // a turn easily outgrows the tail, and these say where it started and what is
 // still open. What is left out — reasoning, output, inbox — is the bulk.
 const MUSE_MIDDLE = ['"kind":"metadata"', '"kind":"run_model"', '"kind":"started"', '"kind":"user_prompt_display"', '"session.name.changed"', '"kind":"assistant_tool_calls_committed"',
-  '"kind":"tool_result_batch_committed"', '"kind":"tool_batch_effect"', '"kind":"approval"', '"kind":"assistant_message_committed"', '"kind":"terminal"'];
+  '"kind":"tool_result_batch_committed"', '"kind":"tool_batch_effect"', '"kind":"approval"', '"kind":"assistant_message_committed"', '"kind":"terminal"',
+  '"kind":"completed"', '"kind":"failed"', '"kind":"cancelled"'];
 const MIDDLE_CHUNK = 4 * 1024 * 1024;
 // A job's terminal status in its state.json, as the status its session ends
 // in. A cut-off or failed job is reported to the Claude session that started
