@@ -10,13 +10,14 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
-const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, applyMuse, clearMuseTurn, QWEN_JOB_TOOLS, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
+const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, applyMuse, clearMuseTurn, QWEN_JOB_TOOLS, extractClaudeMeta, noteOldResults, noteOldCalls, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
 const { T3Store } = require('./t3');
 
 const HEAD_BYTES = 128 * 1024;
 const TAIL_BYTES = 768 * 1024;
 // The middle a big Claude log skips on open is read backwards later, for the
-// stage and names only, in slices so a burst of huge logs can't stall a tick.
+// stage, the names and the sessions it launched, in slices so a burst of huge
+// logs can't stall a tick.
 const BACKFILL = { chunk: 1024 * 1024, perFile: 64 * 1024 * 1024, perTick: 16 * 1024 * 1024 };
 // A line longer than this is a tool result, never a reply or a name.
 const BACKFILL_MAX_LINE = 8 * 1024 * 1024;
@@ -252,6 +253,11 @@ function metaCandidate(line, wantText) {
   const str = line.toString('utf8');
   return MARKER.test(str) ? str : null;
 }
+
+// The same for the lines that launch a Muse or a T3 thread, or answer one.
+const isLaunchResult = (line) => line.includes('"type":"tool_result"') && (line.includes('threadId') || line.includes('mcp:'));
+const isLaunchCall = (line) => line.includes('"type":"tool_use"')
+  && (line.includes('t3_thread_launch') || (line.includes('"Bash"') && (line.includes('muse') || line.includes('t3'))));
 
 function claudeFiles() {
   const out = [];
@@ -762,12 +768,15 @@ class Watcher extends EventEmitter {
           try { applyMuse(session, JSON.parse(line)); } catch {}
         }
       }
+      // what launch results printed, until the middle has been read: their
+      // calls may be in there
+      if (c.agent === 'claude' && !c.parentId) t.launchResults = new Map();
       this.feed(t, tail.toString('utf8'), false, true);
       // The stage marker and the names may sit only in the skipped middle.
       this.backfills.delete(c.file);
       if (c.agent === 'claude' && !c.parentId) {
         if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0 });
-        else delete t.fromHead;
+        else { delete t.fromHead; delete t.launchResults; }
       }
     }
     this.loadJobState(t);
@@ -1049,22 +1058,27 @@ class Watcher extends EventEmitter {
 
   // Reads the skipped middles backwards, newest line first, filling only
   // fields that are empty or were set by the head alone, so a newer value is
-  // never replaced by an older one. Never touches status or background
+  // never replaced by an older one, and adding the launches found there to
+  // the ones the head and tail hold. Never touches status or background
   // tasks: the tail alone decides those. Returns true when a session changed.
   runBackfills() {
     const { chunk, perFile, perTick } = this.backfillLimits;
     let budget = perTick;
     let changed = false;
-    for (const [file, job] of this.backfills) {
+    // names first: the logs that have theirs are read on with what is left
+    const jobs = [...this.backfills];
+    for (const [namesOnly, [file, job]] of [true, false].flatMap((n) => jobs.map((j) => [n, j]))) {
       if (budget <= 0) break;
+      if (!this.backfills.has(file)) continue;
       const s = job.t.session;
       // empty, or still only set by the head
       const want = () => CLAUDE_META.filter((k) => s[k] == null || job.t.fromHead.has(k));
-      let stop = this.trackers.get(file) !== job.t || !want().length;
+      const more = () => !namesOnly || want().length > 0;
+      let stop = this.trackers.get(file) !== job.t;
       try {
         // Positions were fixed at open; a file shorter than that was rewritten.
         if (!stop && (statSafe(file) || { size: -1 }).size < job.end) stop = true;
-        while (!stop && budget > 0 && job.pos > job.start && job.read < perFile) {
+        while (!stop && more() && budget > 0 && job.pos > job.start && job.read < perFile) {
           const from = Math.max(job.start, job.pos - Math.min(chunk, budget, perFile - job.read));
           const buf = readBytes(file, from, job.pos);
           if (buf.length < job.pos - from) { stop = true; break; }
@@ -1078,19 +1092,19 @@ class Watcher extends EventEmitter {
           job.carry = cut > 0 ? Buffer.from(data.subarray(0, cut - 1)) : from === job.start ? null : Buffer.from(data);
           if (job.carry && job.carry.length > BACKFILL_MAX_LINE) job.carry = null;
           if (from !== job.start && cut === 0) continue;
-          if (this.backfillLines(s, data.subarray(cut), want, job.t.fromHead)) changed = true;
-          if (!want().length) stop = true;
+          if (this.backfillLines(s, data.subarray(cut), want, job.t)) changed = true;
         }
       } catch {
         stop = true;
       }
-      if (stop || job.pos <= job.start || job.read >= perFile) { this.backfills.delete(file); delete job.t.fromHead; }
+      if (stop || job.pos <= job.start || job.read >= perFile) { this.backfills.delete(file); delete job.t.fromHead; delete job.t.launchResults; }
     }
     return changed;
   }
 
-  backfillLines(s, data, want, fromHead) {
+  backfillLines(s, data, want, { fromHead, launchResults }) {
     let changed = false;
+    let named = false;
     let end = data.length;
     while (end > 0) {
       const nl = data.lastIndexOf(0x0a, end - 1);
@@ -1098,19 +1112,23 @@ class Watcher extends EventEmitter {
       end = nl === -1 ? 0 : nl;
       if (!line.length) continue;
       const need = want();
-      if (!need.length) break;
-      const str = metaCandidate(line, need.includes('stage') || need.includes('suggestedTitle'));
-      if (!str) continue;
+      const metaLine = need.length ? metaCandidate(line, need.includes('stage') || need.includes('suggestedTitle')) : null;
+      const result = isLaunchResult(line);
+      const call = isLaunchCall(line);
+      if (!metaLine && !result && !call) continue;
       let d;
-      try { d = JSON.parse(str); } catch { continue; }
+      try { d = JSON.parse(metaLine || line.toString('utf8')); } catch { continue; }
+      if (result && noteOldResults(s, d, launchResults)) changed = true;
+      if (call && noteOldCalls(s, d, launchResults)) changed = true;
+      if (!metaLine) continue;
       const meta = extractClaudeMeta(d);
       for (const k of need) {
         // newest first: the first middle value found for a field is final
-        if (meta[k] != null) { s[k] = meta[k]; fromHead.delete(k); changed = true; }
+        if (meta[k] != null) { s[k] = meta[k]; fromHead.delete(k); named = true; }
       }
     }
-    if (changed) claudeTitle(s);
-    return changed;
+    if (named) claudeTitle(s);
+    return changed || named;
   }
 
   feed(t, chunk, dropLastPartial, dropFirst = false) {
@@ -1123,6 +1141,7 @@ class Watcher extends EventEmitter {
       let d;
       try { d = JSON.parse(line); } catch { continue; }
       try { t.apply(t.session, d); } catch {}
+      if (t.launchResults) noteOldResults(t.session, d, t.launchResults);
       // while a backfill may still replace head values: a line that sets a
       // field makes it newer than anything the middle holds
       if (t.fromHead && t.fromHead.size) for (const k of Object.keys(extractClaudeMeta(d))) t.fromHead.delete(k);
@@ -1213,9 +1232,8 @@ class Watcher extends EventEmitter {
   // command names the session (--session-id, maybe one that exists already)
   // or carries the whole prompt, and ran within the hour before it started;
   // each call starts one session. Not linked: a prompt read from a file or
-  // stdin, one that several Claude sessions could have sent, a session T3
-  // manages (T3 knows its parent), and a command in the part of a big Claude
-  // log that is skipped when the board opens it.
+  // stdin, one that several Claude sessions could have sent, and a session T3
+  // manages (T3 knows its parent).
   linkMuseExecs(copies, byId) {
     const byKey = new Map(); // "id:…" or "prompt:…" -> calls
     const add = (key, x) => { const l = byKey.get(key); if (l) l.push(x); else byKey.set(key, [x]); };

@@ -5,9 +5,10 @@ const crypto = require('crypto');
 // Finds the `muse exec` calls in a Bash command and what each one was given.
 // This is a reader for the commands agents write, not a shell: it knows
 // quotes, comments, heredocs, simple NAME=value variables and
-// "$(cat <<'EOF' …)" prompts. Anything else (a shell function's "$@", the
-// output of a command) stays as written, which matches no prompt: a session
-// left without a parent is fine, one given the wrong parent is not.
+// "$(cat <<'EOF' …)" prompts and functions that run the command they are
+// given ("$@"). Anything else (the output of a command, a prompt handed to a
+// function) stays as written, which matches no prompt: a session left without
+// a parent is fine, one given the wrong parent is not.
 
 const MUSE_BIN_RE = /(?:^|\/)muse(?:-bin[\w.-]*)?$/;
 // What may stand before a command in its segment: assignments, keywords,
@@ -145,13 +146,43 @@ function execArgs(words) {
   return e === -1 ? null : words.slice(e + 1);
 }
 
+// Follows the functions a command defines, one segment after the other.
+// Returns a reader of segments that gives each one as the command it runs:
+// `t name muse exec …` is `muse exec …` after t(){ …; shift; "$@"; }.
+function throughFunctions() {
+  const runs = new Map(); // function -> how many arguments it drops first
+  let last = [];
+  let fn = null; // the function whose body this is
+  return (words) => {
+    const before = last;
+    last = words;
+    const cmd = bare(words);
+    if (!fn && (words[0] === 'function' || (words[0] === '{' && before.length === 1))) {
+      fn = { name: words[0] === 'function' ? words[1] : before[0], depth: 0, drop: 0, plain: true };
+      runs.delete(fn.name);
+    }
+    if (fn) {
+      const body = words[0] === 'function' ? bare(words.slice(2)) : cmd;
+      // a shift that may not run (`[ … ] && shift`) leaves the count unknown
+      if (body[0] === 'shift') fn.drop += fn.plain && /^(?:shift|\{)$/.test(words[0]) ? Number(body[1] || 1) : NaN;
+      if (body[0] === '$@' && fn.drop >= 0) runs.set(fn.name, fn.drop);
+      if (body.length && !/^(?:shift|local|declare|typeset|readonly|export)$/.test(body[0])) fn.plain = false;
+      if (words[0] === '{' || (words[0] === 'function' && words[2] === '{')) fn.depth++;
+      if (words[0] === '}' && --fn.depth <= 0) fn = null;
+      return cmd;
+    }
+    return runs.has(cmd[0]) ? bare(cmd.slice(1 + runs.get(cmd[0]))) : cmd;
+  };
+}
+
 // [{ id, prompt, workspace }], one per `muse exec` in the command: the
 // session id it names or, without one, its prompt; and its --workspace.
 function museExecCalls(cmd) {
   if (!cmd.includes('muse') || !cmd.includes('exec')) return [];
   const calls = [];
+  const commandOf = throughFunctions();
   for (const words of segments(cmd)) {
-    const args = execArgs(bare(words));
+    const args = execArgs(commandOf(words));
     if (!args) continue;
     let id = null;
     let workspace = null;

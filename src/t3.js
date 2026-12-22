@@ -37,6 +37,8 @@ const QUERY = `
               THEN json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') END AS nativeId,
          t.title AS title,
          CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.deletedAt') END AS deletedAt,
+         CASE WHEN json_valid(t.payload_json)
               THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parentThreadId
   FROM orchestration_v2_projection_provider_threads pt
   JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id`;
@@ -120,7 +122,8 @@ class T3Store {
           provider: agent,
           status: typeof r.status === 'string' ? r.status : null,
           updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : null,
-          title: typeof r.title === 'string' ? r.title : null,
+          // T3 writes "Deleted thread" over the title of a thread you delete
+          title: typeof r.title === 'string' && !r.deletedAt ? r.title : null,
           parentThreadId: typeof r.parentThreadId === 'string' ? r.parentThreadId : null,
         });
       }

@@ -433,6 +433,20 @@ test('F16: a file that shrinks mid-scan drops its backfill without an error', ()
   assert.doesNotThrow(() => w.tick());
 });
 
+test('a log that still wants a name is read before those that only look for launches', () => {
+  const all = [{ ...custom, customTitle: 'n' }, { type: 'agent-name', agentName: 'n' }, aiTitle, reply('[2/12] Planning\n`/rename t9-n`')];
+  for (let i = 0; i < 4; i++) bigLog([], all);
+  const { id, file } = bigLog([custom], [endTurn]);
+  // enough for one log's middle, not for two
+  const w = new Watcher({ hours: 24, backfill: { chunk: 64 * KB, perTick: 320 * KB } });
+  w.tick();
+  assert.equal(session(w, id).title, 'my name');
+  assert.ok(w.backfills.size > 1, 'the others are still being read');
+  for (let i = 0; i < 100 && w.backfills.size; i++) w.tick();
+  assert.equal(w.backfills.size, 0);
+  assert.equal(w.trackers.get(file).fromHead, undefined);
+});
+
 test('the per-file cap ends a backfill that finds nothing', () => {
   const { id, file } = bigLog([reply('[6/12] Testing')], [endTurn], { tailPad: 1100 * KB });
   const w = new Watcher({ hours: 24, backfill: { chunk: 16 * KB, perFile: 128 * KB } });

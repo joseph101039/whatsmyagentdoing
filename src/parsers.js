@@ -290,10 +290,13 @@ function noteT3Result(s, x) {
 const T3_BASH_START_RE = /(^|[\s;&|/])t3\s+thread\s+start\b/;
 const T3_BARE_ID_RE = /\bmcp:(?:launch:[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/;
 
+function isT3BashStart(b) {
+  return b.name === 'Bash' && typeof b.id === 'string'
+    && typeof b.input?.command === 'string' && T3_BASH_START_RE.test(b.input.command);
+}
+
 function noteT3BashCall(s, b) {
-  if (b.name !== 'Bash' || typeof b.id !== 'string') return;
-  const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
-  if (!T3_BASH_START_RE.test(cmd)) return;
+  if (!isT3BashStart(b)) return;
   const calls = (s.t3BashCalls ||= []);
   calls.push(b.id);
   while (calls.length > T3_MAX_CALLS) calls.shift();
@@ -310,20 +313,71 @@ function noteT3BashResult(s, x) {
   if (bare) pushT3Thread(s, bare[0]);
 }
 
+// The launches in lines older than the ones already applied: the watcher
+// reads the skipped middle of a big Claude log backwards, so a call's result
+// comes before the call. `results` holds what the results seen so far
+// printed, by call id. Both return true when the session changed.
+function noteOldResults(s, d, results) {
+  const content = d && d.type === 'user' && Array.isArray(d.message?.content) ? d.message.content : [];
+  let changed = false;
+  for (const x of content) {
+    if (!x || x.type !== 'tool_result' || typeof x.tool_use_id !== 'string') continue;
+    const txt = toolResultText(x);
+    const json = (txt.match(T3_THREAD_RE) || [])[1] || null;
+    const bare = (txt.match(T3_BARE_ID_RE) || [])[0] || null;
+    if (!json && !bare) continue;
+    results.set(x.tool_use_id, { json, bare });
+    // its call was in the head
+    const known = (s.t3Calls || []).includes(x.tool_use_id) ? json : (s.t3BashCalls || []).includes(x.tool_use_id) ? json || bare : null;
+    if (known && addOldest(s, 't3Threads', known, T3_MAX_THREADS)) changed = true;
+  }
+  return changed;
+}
+
+function noteOldCalls(s, d, results) {
+  const content = d && d.type === 'assistant' && Array.isArray(d.message?.content) ? d.message.content : [];
+  const ts = Date.parse(d && d.timestamp);
+  let changed = false;
+  for (const b of content) {
+    if (!b || b.type !== 'tool_use') continue;
+    if (noteMuseExec(s, b, ts)) changed = true;
+    const bash = isT3BashStart(b);
+    if (!bash && !(T3_LAUNCH_MCP.has(b.name) && typeof b.id === 'string')) continue;
+    const r = results.get(b.id);
+    const thread = r && (r.json || (bash ? r.bare : null));
+    if (thread) { if (addOldest(s, 't3Threads', thread, T3_MAX_THREADS)) changed = true; }
+    // no result yet: one that comes later still matches
+    else if (!r) addOldest(s, bash ? 't3BashCalls' : 't3Calls', b.id, T3_MAX_CALLS);
+  }
+  return changed;
+}
+
+// Into a capped list that drops its oldest first: only where there is room.
+function addOldest(s, key, value, max) {
+  const list = (s[key] ||= []);
+  if (list.includes(value) || list.length >= max) return false;
+  list.unshift(value);
+  return true;
+}
+
 // Claude can run Muse headless in Bash (`muse exec … "<prompt>"`). Muse's log
 // does not say who started it, so what each call was given is kept and the
 // watcher pairs it with the session that has that prompt (or --session-id).
 const MUSE_EXEC_MAX = 30;
 const MUSE_EXEC_TEXT_MAX = 64 * 1024;
 
+// Returns true when there were any. Older lines may come after newer ones
+// (noteOldCalls), so the list is kept in time order.
 function noteMuseExec(s, b, ts) {
-  if (b.name !== 'Bash' || !ts) return;
+  if (b.name !== 'Bash' || !ts) return false;
   const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
   const calls = cmd.length > MUSE_EXEC_TEXT_MAX ? [] : museExecCalls(cmd);
-  if (!calls.length) return;
+  if (!calls.length) return false;
   const list = (s.museExecs ||= []);
   for (const c of calls) list.push({ at: ts, ...c });
+  list.sort((a, c) => a.at - c.at);
   while (list.length > MUSE_EXEC_MAX) list.shift();
+  return true;
 }
 
 // Lines of a reply that are prose: fenced code and `>` quotes often show a
@@ -1081,5 +1135,5 @@ module.exports = {
   QWEN_JOB_TOOLS,
   applyMuse, clearMuseTurn,
   newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, clean, pendingBackground, BG_MAX_MS,
-  extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META,
+  extractClaudeMeta, noteOldResults, noteOldCalls, claudeTitle, graphemeCap, CLAUDE_META,
 };

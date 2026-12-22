@@ -488,6 +488,17 @@ test('the same prompt from two Claude sessions: the workspace tells, else neithe
   assert.deepEqual(ids.map((id) => find(w, id).parentId), ['cl-one', 'cl-two', null]);
 });
 
+test('the same prompt from two Claudes, one after a cd: neither is a parent', () => {
+  const t = Date.now() - 60000;
+  const go = (cwd, prompt, ms) => { const id = crypto.randomUUID(); museLog(id, [meta(cwd, ms), run('started', { prompt }, { ms })]); return id; };
+  claudeBash('cl-cd', 'cd /p/ws && muse exec "Say hi"', t);
+  claudeBash('cl-named', 'muse exec --workspace /p/ws "Say hi"', t + 10);
+  const ids = [go('/p/ws', 'Say hi', t + 500), go('/p/ws', 'Say hi', t + 600)];
+  const w = new Watcher({ psQuery: allAlive });
+  w.tick();
+  assert.deepEqual(ids.map((id) => find(w, id).parentId), [null, null]);
+});
+
 test('muse exec --session-id taking up a session that is older than the command', () => {
   const t = Date.now() - 60000;
   const [resumed, untouched, byHand] = Array.from({ length: 3 }, () => crypto.randomUUID());
@@ -525,6 +536,17 @@ test('the muse exec calls in a command, as an agent writes them', () => {
   only('run(){ muse exec --session-id "$ID" "$@"; }; run "Fix it"', '$id');
   only('prepare(){ echo "$1"; }; prepare "Review notes"; muse exec "Fix it"', ['Fix it']);
   only('P="Real"; P="Other" printf x; muse exec "$P"', ['Real']);
+  // through a function that runs what it is given
+  only('M=/u/bin/muse\nt(){ local n=$1; shift; "$@" </dev/null >"$n.out" 2>&1; }\nt one "$M" exec --json "Fix it" & t two "$M" exec "Then this"', ['Fix it'], ['Then this']);
+  only('function t { time "$@"; }\nt muse exec "Fix it"', ['Fix it']);
+  only('function t() { "$@"; }; t muse exec "Fix it"', ['Fix it']);
+  only('function t()\n{\n  "$@"\n}\nu(){ "$@"; }\nu muse exec "Fix it"', ['Fix it']);
+  only('t(){ [ "$1" = -q ] && shift; "$@"; }; t echo muse exec "Fix it"');
+  only('t(){ if [ "$1" = -q ]; then shift; fi; "$@"; }; t echo muse exec "Fix it"');
+  only('t(){ echo "$@"; }; t muse exec "Fix it"');
+  only('t(){ "$@"; }; echo muse exec "Fix it"');
+  only('t(){ echo "$@"; }; u(){ "$@"; }; t muse exec "Fix it"');
+  only('t(){ "$@"; }; t echo muse exec "Fix it"');
   only('muse exec "Fix it" 10>/tmp/log', ['Fix it']);
   only('muse exec "0">out', ['0']);
   only('muse exec -- "--session-id=abc"', ['--session-id=abc']);
@@ -548,18 +570,94 @@ test('only the muse exec calls Claude makes in Bash are remembered, the last 30'
   assert.deepEqual([s.museExecs.length, s.museExecs[29].prompt], [30, '39']);
 });
 
+// a Claude log too big to be read whole on open: `head` and `tail` are inside
+// the two parts read at once, `middle` is in the part that is skipped
+function bigClaude(id, { head = [], middle = [], tail = [] }, t) {
+  const file = path.join(BASE, 'claude', 'projects', 'p', `${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (l) => JSON.stringify({ timestamp: new Date(t).toISOString(), cwd: '/p/app', ...l }) + '\n';
+  const filler = (kb) => line({ type: 'progress', data: 'x'.repeat(1000) }).repeat(kb);
+  fs.writeFileSync(file, line({ type: 'user', message: { role: 'user', content: 'go' } }) + head.map(line).join('')
+    + filler(200) + middle.map(line).join('') + filler(800) + tail.map(line).join(''));
+  return file;
+}
+const use = (id, name, input = {}) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+const result = (id, content) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+
+test('a muse exec in the skipped middle of a big Claude log still links', () => {
+  const t = Date.now() - 60000;
+  const started = (prompt) => { const id = crypto.randomUUID(); museLog(id, [meta('/p/app', t + 900), run('started', { prompt }, { ms: t + 1000 })]); return id; };
+  // every name is in the tail, so nothing else is left to look for
+  const names = [{ type: 'custom-title', customTitle: 'n' }, { type: 'agent-name', agentName: 'n' }, { type: 'ai-title', aiTitle: 'n' },
+    { type: 'assistant', message: { content: [{ type: 'text', text: '[2/12] Planning\n`/rename t1-n`' }] } }];
+  bigClaude('cl-mid', {
+    middle: [use('a', 'Bash', { command: 'muse exec "middle one"' }), use('b', 'Grep', { command: 'muse exec "only read about"' }), result('b', 'muse exec "only read about"')],
+    tail: [{ ...use('c', 'Bash', { command: 'muse exec "tail one"' }), timestamp: new Date(t + 10).toISOString() }, ...names],
+  }, t);
+  const ids = ['middle one', 'tail one', 'only read about'].map(started);
+  const w = new Watcher({ psQuery: allAlive });
+  w.tick();
+  assert.equal(w.backfills.size, 0);
+  assert.deepEqual(ids.map((id) => find(w, id).parentId), ['cl-mid', 'cl-mid', null]);
+  const s = find(w, 'cl-mid');
+  assert.deepEqual(s.museExecs.map((x) => x.prompt), ['middle one', 'tail one'], 'oldest first, each once');
+  assert.deepEqual([s.title, s.stage.name], ['n', 'Planning']);
+});
+
+test('the skipped middle keeps the newest 30 muse exec calls', () => {
+  const t = Date.now() - 60000;
+  const many = (from, n) => Array.from({ length: n }, (_, i) => ({ ...use(`m${from + i}`, 'Bash', { command: `muse exec "p${from + i}"` }), timestamp: new Date(t + from + i).toISOString() }));
+  bigClaude('cl-many', { head: many(0, 5), middle: many(5, 40), tail: many(45, 5) }, t);
+  const w = new Watcher({ psQuery: allAlive });
+  w.tick();
+  assert.deepEqual(find(w, 'cl-many').museExecs.map((x) => x.prompt), Array.from({ length: 30 }, (_, i) => `p${20 + i}`));
+});
+
+test('T3 threads launched in the skipped middle are remembered, wherever the call and its result sit', () => {
+  const t = Date.now() - 60000;
+  const bare = `mcp:launch:${'a'.repeat(64)}`;
+  bigClaude('cl-t3', {
+    head: [use('h', 'mcp__t3-code__t3_thread_launch')],
+    middle: [
+      result('h', [{ type: 'text', text: '{"threadId":"mcp:head-call"}' }]),
+      use('m', 'mcp__t3__t3_thread_launch'), result('m', '{"threadId":"mcp:middle"}'),
+      use('b', 'Bash', { command: 't3 thread start p "x"' }), result('b', `started ${bare}`),
+      use('o', 'Bash', { command: 'cat log' }), result('o', '{"threadId":"mcp:only-printed"}'),
+      use('e', 'mcp__t3-code__t3_thread_launch'), use('live', 'mcp__t3-code__t3_thread_launch'),
+    ],
+    tail: [result('e', '{"threadId":"mcp:tail-result"}')],
+  }, t);
+  const w = new Watcher({ psQuery: allAlive });
+  w.tick();
+  assert.deepEqual([...find(w, 'cl-t3').t3Threads].sort(), ['mcp:head-call', 'mcp:middle', 'mcp:tail-result', bare].sort());
+  // a call still waiting for its result when the board opened
+  fs.appendFileSync(path.join(BASE, 'claude', 'projects', 'p', 'cl-t3.jsonl'), JSON.stringify({ timestamp: new Date().toISOString(), ...result('live', '{"threadId":"mcp:live"}') }) + '\n');
+  w.tick();
+  assert.ok(find(w, 'cl-t3').t3Threads.includes('mcp:live'));
+});
+
+test('a T3 launch answered while the skipped middle is still being read is remembered', () => {
+  const file = bigClaude('cl-late', { middle: [use('m', 'mcp__t3__t3_thread_launch')] }, Date.now() - 60000);
+  const w = new Watcher({ psQuery: allAlive, backfill: { chunk: 16 * 1024, perTick: 16 * 1024 } });
+  w.tick();
+  fs.appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...result('m', '{"threadId":"mcp:late"}') }) + '\n');
+  for (let i = 0; i < 3000 && w.backfills.has(file); i++) w.tick();
+  assert.equal(w.backfills.has(file), false);
+  assert.deepEqual(find(w, 'cl-late').t3Threads, ['mcp:late']);
+});
+
 dbTest('T3: a delegated Muse thread has its title and its parent, also under a second Claude account', () => {
   const file = path.join(BASE, 't3', 'userdata', 'statev2.sqlite');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider TEXT, status TEXT, updated_at TEXT, payload_json TEXT)');
   db.exec('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, payload_json TEXT)');
-  const add = (thread, provider, driver, nativeId, title, parent = null, status = 'active') => {
+  const add = (thread, provider, driver, nativeId, title, parent = null, status = 'active', deletedAt = null) => {
     db.prepare('INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)')
       .run(thread, provider, status, new Date(Date.now() + 1000).toISOString(), JSON.stringify({ driver, nativeThreadRef: { nativeId } }));
-    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)').run(thread, title, JSON.stringify({ lineage: { parentThreadId: parent } }));
+    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)').run(thread, title, JSON.stringify({ lineage: { parentThreadId: parent }, deletedAt }));
   };
-  const [delegated, launched, own, idle] = Array.from({ length: 4 }, () => crypto.randomUUID());
+  const [delegated, launched, own, idle, deleted] = Array.from({ length: 5 }, () => crypto.randomUUID());
   const t = Date.now() - 1000;
   claudeBash('cl-b', 'ls', t, [{ type: 'tool_use', id: 'l1', name: 'mcp__t3-code__t3_thread_launch', input: {} }]);
   fs.appendFileSync(path.join(BASE, 'claude', 'projects', 'p', 'cl-b.jsonl'),
@@ -569,14 +667,16 @@ dbTest('T3: a delegated Muse thread has its title and its parent, also under a s
   add('mcp:launched', 'muse', 'muse', launched, 'A thread of its own');
   add('th-own', 'my-muse', 'muse', own, 'Opened by hand');
   add('th-idle', 'muse', 'muse', idle, 'Idle', null, 'idle');
+  add('th-gone', 'muse', 'muse', deleted, 'Deleted thread', 'th-parent', 'idle', new Date().toISOString());
   db.close();
-  for (const id of [delegated, launched, own, idle]) museLog(id, [meta(), run('started', { prompt: 'go' })], { lock: lockFor(5001) });
+  for (const id of [delegated, launched, own, idle, deleted]) museLog(id, [meta(), run('started', { prompt: 'go' })], { lock: lockFor(5001) });
   const w = new Watcher({ psQuery: allAlive });
   w.tick();
   const got = (id) => { const s = find(w, id); return [s.title, s.parentId, s.spawnedBy ?? null]; };
   assert.deepEqual(got(delegated), ['Write the tests', 'cl-b', 'claude']);
   assert.deepEqual(got(launched), ['A thread of its own', 'cl-b', 'claude']);
   assert.deepEqual(got(own), ['Opened by hand', null, null]);
+  assert.deepEqual(got(deleted), [null, 'cl-b', 'claude'], 'T3 replaces the title of a thread you delete');
   assert.equal(find(w, 'cl-b').title, 'Parent');
   assert.equal(find(w, idle).status, 'thinking', 'T3 calls the thread idle; the log has not ended the turn');
 });
