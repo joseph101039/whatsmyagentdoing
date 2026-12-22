@@ -42,7 +42,7 @@
     claude: ['#c96442', '#d9825f', '#b4553a', '#e09a72'],
     codex: ['#10a37f', '#2bb38f', '#0d8a6b', '#4cc3a0'],
     gemini: ['#4f7cf0', '#6b8ff5', '#3d66d6', '#8aa6f8'],
-    muse: ['#b0399a', '#c45bb0', '#8f2c7d', '#d68cc7'],
+    muse: ['#0866ff', '#3a86ff', '#0552d0', '#6ba4ff'],
     qwen: ['#615ced', '#7b77f0', '#4c47d6', '#9a97f4'],
   };
   // Flat provider badges (self-drawn SVG), shared by both renderers and the
@@ -54,7 +54,7 @@
     claude: { label: 'Claude', short: 'Cl', color: '#c96442', logo: '/assets/agents/claude.svg' },
     codex: { label: 'Codex', short: 'Cx', color: '#10a37f', logo: '/assets/agents/codex.svg' },
     gemini: { label: 'Gemini', short: 'G', color: '#4f7cf0', logo: '/assets/agents/gemini.svg' },
-    muse: { label: 'Muse', short: 'M', color: '#b0399a', logo: '/assets/agents/muse.svg' },
+    muse: { label: 'Muse', short: 'M', color: '#0866ff', logo: '/assets/agents/muse.svg' },
     qwen: { label: 'Qwen', short: 'Q', color: '#615ced', logo: '/assets/agents/qwen.svg', retired: true },
   };
   for (const badge of Object.values(AGENT_BADGES)) {
