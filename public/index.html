@@ -24,6 +24,7 @@
     --codex: #10a37f;
     --gemini: #4f7cf0;
     --qwen: #615ced;
+    --muse: #b0399a;
     --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
   }
   @media (prefers-color-scheme: dark) {
@@ -270,7 +271,7 @@
               <button data-v="claude"><img class="agent-logo" src="/assets/agents/claude.svg" alt="">Claude</button>
               <button data-v="codex"><img class="agent-logo" src="/assets/agents/codex.svg" alt="">Codex</button>
               <button data-v="gemini"><img class="agent-logo" src="/assets/agents/gemini.svg" alt="">Gemini</button>
-              <button data-v="qwen"><img class="agent-logo" src="/assets/agents/qwen.svg" alt="">Qwen</button>
+              <button data-v="muse"><img class="agent-logo" src="/assets/agents/muse.svg" alt="">Muse</button>
             </div>
             <div class="setting-toggles">
               <label class="tog"><input type="checkbox" id="showSub"> <span data-t="subagents"></span></label>
@@ -343,12 +344,13 @@ const store = (() => {
 })();
 
 const PREF_DEFAULTS = { view: 'office', quality: 'mid', scene: 'office', agent: 'all', showSub: false, showIdle: false, showAgent: true, focus: false, lang: 'auto' };
+const currentAgents = () => Object.entries(OFFICE_AGENT_BADGES).filter(([, a]) => !a.retired);
 function validPreference(k, v) {
   if (!Object.hasOwn(PREF_DEFAULTS, k)) return false;
   if (typeof PREF_DEFAULTS[k] === 'boolean') return typeof v === 'boolean';
   if (k === 'view') return ['office', 'list', 'guide'].includes(v);
   if (k === 'quality') return ['mid', 'high'].includes(v);
-  if (k === 'agent') return ['all', ...Object.keys(OFFICE_AGENT_BADGES)].includes(v);
+  if (k === 'agent') return v === 'all' || currentAgents().some(([key]) => key === v);
   if (k === 'lang') return v === 'auto' || Object.hasOwn(I18N, v);
   return typeof v === 'string' && /^[a-z0-9-]+$/.test(v);
 }
@@ -378,7 +380,7 @@ const state = {
 };
 
 const ACTIVE = new Set(['thinking', 'tool', 'typing']);
-const AGENT_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', qwen: 'Qwen' };
+const AGENT_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', muse: 'Muse', qwen: 'Qwen' };
 const GROUPS = [
   { key: 'needsYou', match: (s) => s === 'waiting' || s === 'error' },
   { key: 'working', match: (s) => ACTIVE.has(s) },
@@ -427,6 +429,7 @@ function resumeCmd(s) {
   const cd = s.cwd ? `cd ${shq(s.cwd)} && ` : '';
   if (s.agent === 'claude') return `${cd}claude --resume ${shq(s.id)}`;
   if (s.agent === 'gemini') return `${cd}gemini --resume ${shq(s.sessionId || s.id)}`;
+  if (s.agent === 'muse') return `${cd}muse resume ${shq(s.id)}`;
   if (s.agent === 'qwen' && s.jobId) return '';
   if (s.agent === 'qwen') return `${cd}qwen --resume ${shq(s.sessionId || s.id)}`;
   return `${cd}codex resume ${shq(s.id)}`;
@@ -937,7 +940,7 @@ langSel.addEventListener('change', () => {
   applyLang(chooseLang(state.data.lang));
   render();
 });
-document.getElementById('agentLegend').innerHTML = Object.entries(OFFICE_AGENT_BADGES)
+document.getElementById('agentLegend').innerHTML = currentAgents()
   .map(([key, a]) => `<span>${agentLogo(key)}${a.label}</span>`).join('');
 // Open tabs share preferences; keep filters, language, scene and badges in
 // sync when they change in another tab.

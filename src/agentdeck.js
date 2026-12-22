@@ -206,7 +206,7 @@ function mergeSessions(logSessions, feed, parents = new Map(), now = Date.now())
   const busyChildren = [];
   for (const [key, log] of logs) {
     if (out.has(key)) continue;
-    // Agents without AgentDeck hooks (Gemini, Qwen) keep the log-based presence.
+    // Agents without AgentDeck hooks (Gemini, Muse, Qwen) keep the log-based presence.
     if (!FEED_AGENTS.has(log.agent)) { out.set(key, { ...log }); continue; }
     const s = { ...log, alive: false };
     out.set(key, s);

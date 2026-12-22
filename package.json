@@ -1,7 +1,7 @@
 {
   "name": "whatsmyagentdoing",
   "version": "0.3.0",
-  "description": "See what every Claude Code, Codex, Gemini CLI and Qwen Code agent on your machine is doing, live in your browser.",
+  "description": "See what every Claude Code, Codex, Gemini CLI and Muse Code agent on your machine is doing, live in your browser.",
   "bin": {
     "whatsmyagentdoing": "bin/cli.js"
   },
@@ -20,6 +20,7 @@
     "claude-code",
     "codex",
     "gemini",
+    "muse",
     "qwen",
     "agents",
     "dashboard",

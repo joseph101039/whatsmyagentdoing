@@ -1,6 +1,6 @@
 ---
 name: myoffice
-description: Open a live office view of every Claude Code, Codex, Gemini CLI and Qwen Code agent on this machine — who is thinking, running a tool, writing a reply, waiting for the user, or done. Use when the user types /myoffice, asks what their agents are doing, wants to see all running sessions, or which agent is stuck or finished ("我的 agent 在幹嘛", "show my agents").
+description: Open a live office view of every Claude Code, Codex, Gemini CLI and Muse Code agent on this machine — who is thinking, running a tool, writing a reply, waiting for the user, or done. Use when the user types /myoffice, asks what their agents are doing, wants to see all running sessions, or which agent is stuck or finished ("我的 agent 在幹嘛", "show my agents").
 ---
 
 # myoffice
@@ -57,5 +57,5 @@ Options the user may ask for:
   the user asks in chat what their other agents are doing: run
   `node "<base directory>/bin/cli.js" --json --hours 2` and summarize by status.
 
-Everything is read locally from `~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp` and `~/.qwen/projects`;
+Everything is read locally from `~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp` and `~/.local/share/muse/sessions`;
 the server listens on 127.0.0.1 only and sends nothing anywhere.

@@ -13,6 +13,7 @@
 //   interrupted, error, idle
 
 const path = require('path');
+const { museExecCalls, promptKey } = require('./shell');
 
 const WAITING_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const STOP_TOOLS = new Set(['TaskStop', 'KillShell']);
@@ -50,6 +51,17 @@ function newSession(agent, id, file) {
     qwenPromptId: null,
     qwenRuntimeDead: null,
     qwenPending: null,
+    // Muse: the name you gave the session, the run that is the current turn,
+    // its open tool calls and approvals, and the first prompt as typed (the
+    // watcher matches it to the `muse exec` command that started it).
+    museTitle: null,
+    museRunId: null,
+    museRunOver: false,
+    museCalls: null,
+    museApprovals: null,
+    museFirstPrompt: null,
+    // Claude: the `muse exec` commands it ran in Bash.
+    museExecs: null,
     // T3: ids of launch calls awaiting their result (the t3 MCP tool and the
     // `t3 thread start` CLI in Bash), and the thread ids collected from those
     // results (the watcher links the launched sessions).
@@ -223,7 +235,10 @@ function noteQwenJobs(s, x) {
 // that launched it. Only the launch tools count — any other tool can print a
 // thread id, so results are matched to a recorded call id, never grepped.
 // Claude and Qwen name the t3 MCP tool in full.
-const T3_LAUNCH_MCP = 'mcp__t3__t3_thread_launch';
+// The server is `t3-code` inside T3 Code and `t3` outside it.
+const T3_LAUNCH_MCP = new Set(['mcp__t3__t3_thread_launch', 'mcp__t3-code__t3_thread_launch']);
+// Muse writes the server's dash as an underscore, sometimes behind `muse.`.
+const T3_LAUNCH_MUSE_RE = /^(?:muse\.)?mcp__t3(?:[_-]code)?__t3_thread_launch$/;
 // Codex logs the bare tool name with its MCP namespace beside it
 // (mcp__t3_code_direct inside T3, mcp__t3 outside); a call logged without a
 // namespace (older Codex) is taken by name alone.
@@ -293,6 +308,22 @@ function noteT3BashResult(s, x) {
   if (m) { pushT3Thread(s, m[1]); return; }
   const bare = txt.match(T3_BARE_ID_RE);
   if (bare) pushT3Thread(s, bare[0]);
+}
+
+// Claude can run Muse headless in Bash (`muse exec … "<prompt>"`). Muse's log
+// does not say who started it, so what each call was given is kept and the
+// watcher pairs it with the session that has that prompt (or --session-id).
+const MUSE_EXEC_MAX = 30;
+const MUSE_EXEC_TEXT_MAX = 64 * 1024;
+
+function noteMuseExec(s, b, ts) {
+  if (b.name !== 'Bash' || !ts) return;
+  const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
+  const calls = cmd.length > MUSE_EXEC_TEXT_MAX ? [] : museExecCalls(cmd);
+  if (!calls.length) return;
+  const list = (s.museExecs ||= []);
+  for (const c of calls) list.push({ at: ts, ...c });
+  while (list.length > MUSE_EXEC_MAX) list.shift();
 }
 
 // Lines of a reply that are prose: fenced code and `>` quotes often show a
@@ -474,8 +505,9 @@ function applyClaude(s, d) {
         } else if (b.type === 'tool_use') {
           noteBackgroundCall(s, b);
           noteQwenCall(s, b);
-          if (b.name === T3_LAUNCH_MCP) noteT3Launch(s, b.id);
+          if (T3_LAUNCH_MCP.has(b.name)) noteT3Launch(s, b.id);
           noteT3BashCall(s, b);
+          noteMuseExec(s, b, ts);
           set(s, WAITING_TOOLS.has(b.name) ? 'waiting' : 'tool', describeClaudeTool(b.name, b.input));
         }
       }
@@ -828,7 +860,7 @@ function applyQwen(s, d) {
         s.qwenPending.set(fc.id, { ask, desc: ask ? 'Asking you a question' : describeGeminiTool({ name: fc.name, args: fc.args || {} }) });
         // The t3 MCP arrives wrapped in the generic tool_call: the inner
         // name is what identifies the launch tool.
-        if (fc.name === 'tool_call' && fc.args && fc.args.name === T3_LAUNCH_MCP) noteT3Launch(s, fc.id);
+        if (fc.name === 'tool_call' && fc.args && T3_LAUNCH_MCP.has(fc.args.name)) noteT3Launch(s, fc.id);
       }
       const text = clean(parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n'));
       if (text) s.reply = text;
@@ -856,8 +888,191 @@ function applyQwen(s, d) {
   }
 }
 
+// ---------------------------------------------------------------------- Muse
+//
+// ~/.local/share/muse/sessions/YYYY/MM/DD/<session id>/session.jsonl: an
+// event log. Each line has recorded_at (microseconds) and a payload whose
+// `kind` names the record and whose `event` or `record` holds it. One turn is
+// one run: started, model steps and tool batches, then terminal.
+
+// Calls that wait for you rather than run.
+const MUSE_WAITING_TOOLS = new Set(['request_user_input']);
+// T3 Code puts a note about the sender in front of a prompt it relays.
+const T3_PROMPT_NOTE_RE = /^\s*\[T3 Code:[^\]]*\]\s*/;
+
+function describeMuseTool(name, raw) {
+  let a = raw;
+  if (typeof raw === 'string') { try { a = JSON.parse(raw); } catch { a = null; } }
+  if (!a || typeof a !== 'object') a = {};
+  const tool = String(name || 'tool').replace(/^muse\./, '');
+  if (tool.startsWith('mcp__')) {
+    const [, server, ...rest] = tool.split('__');
+    return `${server} · ${rest.join('__')}`;
+  }
+  const file = a.path ? ` ${path.basename(String(a.path))}` : '';
+  switch (tool) {
+    case 'bash':
+    case 'shell':
+      return `Shell: ${short(a.description || a.command)}`;
+    case 'read_file': return `Read${file}`;
+    case 'write_file': return `Write${file}`;
+    case 'edit_file': return `Edit${file}`;
+    case 'search': return `Search ${short(a.pattern || a.query, 60)}`.trim();
+    case 'tool_search': return `ToolSearch ${short(a.query, 60)}`.trim();
+    case 'web_search': return `WebSearch “${short(a.query, 60)}”`;
+    case 'web_fetch': return `WebFetch ${short(a.url, 60)}`.trim();
+    case 'read_skill': return `Skill ${short(a.name, 60)}`.trim();
+    case 'write_todos': return 'Updating todo list';
+    case 'subagent_spawn': return `Subagent: ${short(a.task_name || a.objective, 60)}`;
+    case 'subagent_wait': return 'Waiting for a subagent';
+    default: return tool;
+  }
+}
+
+// What is open decides the status: something that waits for you wins, then
+// the last call started. An approval the LLM judge is reviewing is not
+// yours to answer, so it leaves the call showing as running.
+function museStatus(s) {
+  const calls = [...s.museCalls.values()];
+  const held = [...s.museApprovals.values()].find((a) => !a.auto);
+  const ask = held || calls.find((c) => c.ask);
+  if (ask) set(s, 'waiting', ask.desc);
+  else if (calls.length) set(s, 'tool', calls[calls.length - 1].desc);
+  else set(s, 'thinking', null);
+}
+
+function clearMuseTurn(s) {
+  s.museCalls = new Map();
+  s.museApprovals = new Map();
+}
+
+function musePrompt(text) {
+  return clean(String(text).replace(/<runtime_info>[\s\S]*?<\/runtime_info>/g, ' ').replace(T3_PROMPT_NOTE_RE, ''));
+}
+
+function applyMuseRun(s, runId, e, ts) {
+  if (e.kind === 'started') {
+    s.museRunId = runId || null;
+    s.museRunOver = false;
+    clearMuseTurn(s);
+    if (typeof e.prompt === 'string') {
+      s.prompt = musePrompt(e.prompt);
+      if (!s.museFirstPrompt) s.museFirstPrompt = promptKey(e.prompt);
+      // a subagent's prompt is a form: its Objective is what it was sent to do
+      const objective = s.subagent && !s.task ? e.prompt.match(/^Objective:[ \t]*(\S.*)$/m) : null;
+      if (objective) s.task = clean(objective[1], 200);
+    }
+    s.reply = null;
+    s.turnStartedAt = ts;
+    set(s, 'thinking', null);
+    return;
+  }
+  if (!s.museRunId) s.museRunId = runId || null;
+  switch (e.kind) {
+    case 'user_prompt_display':
+      // the prompt as the client shows it, without injected context
+      if (typeof e.prompt === 'string') s.prompt = musePrompt(e.prompt) || s.prompt;
+      return;
+    case 'reasoning_summary_delta':
+    case 'reasoning_summary_committed':
+    case 'reasoning_committed':
+      if (!s.museCalls.size) set(s, 'thinking', null);
+      return;
+    case 'assistant_message_committed': {
+      const text = clean(e.text);
+      if (!text) return;
+      s.reply = text;
+      if (!s.museCalls.size) set(s, 'typing', null);
+      return;
+    }
+    case 'assistant_tool_calls_committed':
+      for (const c of Array.isArray(e.tool_calls) ? e.tool_calls : []) {
+        if (!c || typeof c.call_id !== 'string') continue;
+        const ask = MUSE_WAITING_TOOLS.has(c.name);
+        s.museCalls.set(c.call_id, { ask, desc: ask ? 'Asking you a question' : describeMuseTool(c.name, c.args) });
+        if (typeof c.name === 'string' && T3_LAUNCH_MUSE_RE.test(c.name)) noteT3Launch(s, c.call_id);
+      }
+      museStatus(s);
+      return;
+    case 'tool_result_batch_committed':
+      // answers every call of the step, also one refused before it ran
+      for (const r of Array.isArray(e.results) ? e.results : []) {
+        if (!r || !s.t3Calls || !s.t3Calls.includes(r.tool_call_id)) continue;
+        const m = typeof r.text === 'string' ? r.text.match(T3_THREAD_RE) : null;
+        if (m) pushT3Thread(s, m[1]);
+      }
+      clearMuseTurn(s);
+      set(s, 'thinking', null);
+      return;
+    case 'terminal':
+      clearMuseTurn(s);
+      s.museRunOver = true;
+      if (e.terminal === 'completed') set(s, 'done', null);
+      else if (e.terminal === 'cancelled') set(s, 'interrupted', null);
+      else {
+        set(s, 'error', null);
+        s.error = short(e.reason || e.terminal || 'Error', 120);
+      }
+      return;
+  }
+}
+
+function applyMuse(s, d) {
+  const p = d && d.payload;
+  if (!p || typeof p !== 'object') return;
+  const ts = Number.isFinite(d.recorded_at) ? Math.floor(d.recorded_at / 1000) : null;
+  if (!s.museCalls) clearMuseTurn(s);
+  if (d.payload_type === 'session.name.changed') {
+    // Muse names every session itself (two random words); only a name you
+    // gave is a title
+    if (p.source !== 'automatic') s.museTitle = typeof p.new_name === 'string' && p.new_name.trim() ? p.new_name.trim() : null;
+    return;
+  }
+  const e = p.event || p.record || {};
+  // A record of another run — the previous turn's end, or an approval of its,
+  // landing late — says nothing about this turn, nor does one that lands
+  // after its own run ended.
+  if (e.kind !== 'started' || p.kind !== 'run') {
+    if (p.run_id && s.museRunId && (p.run_id !== s.museRunId || s.museRunOver)) return;
+  }
+  switch (p.kind) {
+    case 'metadata':
+      if (typeof e.workspace_root === 'string') s.cwd = e.workspace_root;
+      if (typeof e.model_id === 'string') s.model = e.model_id;
+      if (ts && !s.startedAt) s.startedAt = ts;
+      return;
+    case 'run_model':
+      if (typeof e.model_id === 'string') s.model = e.model_id;
+      return;
+    case 'run':
+      if (ts) stamp(s, new Date(ts).toISOString());
+      applyMuseRun(s, p.run_id, e, ts);
+      return;
+    case 'tool_batch_effect':
+      if (ts) stamp(s, new Date(ts).toISOString());
+      if (e.kind === 'terminal' && s.museCalls.delete(e.call_id)) museStatus(s);
+      return;
+    case 'approval': {
+      if (ts) stamp(s, new Date(ts).toISOString());
+      const id = e.pending_action_id;
+      if (typeof id !== 'string') return;
+      // the request says who looks at it first: you, or the LLM judge
+      if (e.kind === 'requested') s.museApprovals.set(id, { auto: /^automated/.test(e.presentation_phase || ''), desc: describeMuseTool(e.tool_name, e.raw_args) });
+      else if (e.kind === 'decision_applied') s.museApprovals.delete(id);
+      else if (s.museApprovals.has(id)) {
+        if (e.kind === 'automated_review_started') s.museApprovals.get(id).auto = true;
+        // the judge passed on it: now it is yours
+        else if (e.kind === 'automated_review_not_applied') s.museApprovals.get(id).auto = false;
+      }
+      museStatus(s);
+      return;
+    }
+  }
+}
+
 module.exports = {
   QWEN_JOB_TOOLS,
+  applyMuse, clearMuseTurn,
   newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, clean, pendingBackground, BG_MAX_MS,
   extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META,
 };

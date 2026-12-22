@@ -10,11 +10,11 @@ const TEAM = [
   ['codex', 'landing-page', 'Make the hero section responsive'],
   ['claude', 'mobile-app', 'Fix the crash on the settings screen'],
   ['gemini', 'data-pipeline', 'Backfill last week of events'],
-  ['qwen', 'search-service', 'Speed up the fuzzy matcher'],
+  ['muse', 'search-service', 'Speed up the fuzzy matcher'],
   ['claude', 'design-system', 'Add a dark variant to Button'],
   ['claude', 'docs-site', 'Write the getting-started guide'],
   ['codex', 'billing', 'Handle failed card retries'],
-  ['qwen', 'cli-tools', 'Add a --json flag to export'],
+  ['muse', 'cli-tools', 'Add a --json flag to export'],
   ['claude', 'auth-service', 'Rotate the signing keys'],
   ['gemini', 'infra', 'Bump the Postgres instance size'],
   ['claude', 'blog', 'Draft the release notes for v2.3'],
@@ -24,7 +24,7 @@ const TOOLS = {
   claude: ['Bash: npm test', 'Edit routes.ts', 'Read schema.prisma', 'Grep "retry"', 'Bash: git diff', 'Write README.md', 'WebSearch “Postgres upgrade”', 'github · create_pull_request'],
   gemini: ['Shell: npm run lint', 'ReadFile schema.sql', 'WebSearch “pg_upgrade”', 'Edit pipeline.py'],
   codex: ['Shell: pnpm test', 'Shell: rg TODO src', 'Editing app.tsx', 'Shell: npx tsc --noEmit', 'Shell: git status'],
-  qwen: ['Shell: npm test', 'ReadFile matcher.ts', 'Edit export.ts', 'Grep "TODO"'],
+  muse: ['Shell: npm test', 'Read matcher.ts', 'Edit export.ts', 'Search TODO'],
 };
 
 const REPLIES = [
@@ -49,7 +49,7 @@ class DemoWatcher extends EventEmitter {
       file: null,
       cwd: `/home/dev/${project}`,
       title: prompt,
-      model: { claude: 'claude-opus-5-5', codex: 'gpt-5-codex', gemini: 'gemini-3-pro', qwen: 'qwen4-35b-a3b' }[agent],
+      model: { claude: 'claude-opus-5-5', codex: 'gpt-5-codex', gemini: 'gemini-3-pro', muse: 'muse' }[agent],
       subagent: false,
       parentId: null,
       status: 'idle',

@@ -1,6 +1,6 @@
 # 👀 whatsmyagentdoing
 
-**A Claude Code / Codex skill: type `/myoffice` and see what every Claude Code, Codex, Gemini CLI and Qwen Code agent on your machine is doing — live, in a little office.**
+**A Claude Code / Codex skill: type `/myoffice` and see what every Claude Code, Codex, Gemini CLI and Muse Code agent on your machine is doing — live, in a little office.**
 
 ![The 3D office: agents at their desks, off-duty ones wandering around](docs/office-3d.gif)
 
@@ -51,13 +51,13 @@ The UI speaks English, 繁體中文, 简体中文, 日本語, 한국어, Españo
 
 In list view, sessions are grouped into **Needs you → Working → Finished**, with a live timer for the current turn, a copy button for the resume command (`claude --resume …` / `codex resume …`), optional browser notifications when an agent finishes, and filters for Claude / Codex / subagents. The tab title shows how many agents are working.
 
-**Agent badges:** in both 2D and 3D, flat round badges (orange ✻ Claude, green >_ Codex, blue ✦ Gemini, purple Q Qwen) identify each agent beside its name, including subagents. The same icons appear in the legend, list cards and filters. Open **Settings → Agent badges** to hide the office markers and legend; your choice is saved. Icons are bundled locally, with initials as a fallback if an image cannot load. See [about the badges](assets/agents/README.md).
+**Agent badges:** in both 2D and 3D, flat round badges (orange ✻ Claude, green >_ Codex, blue ✦ Gemini, magenta M Muse) identify each agent beside its name, including subagents. The same icons appear in the legend, list cards and filters. Open **Settings → Agent badges** to hide the office markers and legend; your choice is saved. Icons are bundled locally, with initials as a fallback if an image cannot load. See [about the badges](assets/agents/README.md).
 
 The toolbar keeps the view, 2D/3D and office-only controls visible. Scene selection, agent filters, display options, notifications and language are grouped under **Settings**.
 
 **Office only:** the ⤢ button beside 2D/3D hides the header, toolbar and legend so the office fills the window; shrink the window to keep it in a corner of the screen. Press ⤡ in the top-right corner or Esc to bring everything back. The choice is saved.
 
-Works with Claude Code (CLI, desktop, IDE), Codex (CLI, desktop, IDE), Gemini CLI and Qwen Code — anything that writes session logs to disk. (Google Antigravity keeps its conversations in an undocumented binary store and isn't supported yet.)
+Works with Claude Code (CLI, desktop, IDE), Codex (CLI, desktop, IDE), Gemini CLI and Muse Code — anything that writes session logs to disk. (Google Antigravity keeps its conversations in an undocumented binary store and isn't supported yet.)
 
 ## Options
 
@@ -85,10 +85,11 @@ No hooks, no config, no API keys. Both tools already append every message and to
 - Claude Code: `~/.claude/projects/<project>/<session>.jsonl` (+ `subagents/`)
 - Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
 - Gemini CLI: `~/.gemini/tmp/<project>/chats/session-*.jsonl` (project paths from `~/.gemini/projects.json`)
-- Qwen Code: `~/.qwen/projects/<project>/chats/<session>.jsonl` (or `$QWEN_HOME/projects`)
+- Muse Code: `~/.local/share/muse/sessions/YYYY/MM/DD/<session>/session.jsonl` (or `$XDG_DATA_HOME/muse/sessions`); `.session.lock` beside it says whether the session is still running. A `muse exec` that Claude runs in Bash shows as its subagent when the command carries the prompt or `--session-id`
+- Qwen Code (still read, no longer listed in the filters): `~/.qwen/projects/<project>/chats/<session>.jsonl` (or `$QWEN_HOME/projects`)
 - local-llm-delegate jobs (Qwen run by `delegate_local`): `~/.local/state/local-llm-delegate/jobs/<job>/home/.qwen/projects/*/chats/*.jsonl` (or `$LOCAL_LLM_STATE_DIR/jobs`), shown as a subagent of the Claude session that started the job
 
-`whatsmyagentdoing` tails those files (read-only), turns the latest event into a status, and pushes it to the page over Server-Sent Events. Set `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME` / `QWEN_HOME` / `LOCAL_LLM_STATE_DIR` if yours live elsewhere.
+`whatsmyagentdoing` tails those files (read-only), turns the latest event into a status, and pushes it to the page over Server-Sent Events. Set `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME` / `XDG_DATA_HOME` / `QWEN_HOME` / `LOCAL_LLM_STATE_DIR` if yours live elsewhere.
 
 **Privacy:** nothing leaves your machine. The server binds to `127.0.0.1` only and rejects requests that aren't addressed to localhost. No runtime dependencies — read `src/` in five minutes. (`web/office3d.js` is the 3D source; `npm run build` bundles it with three.js into `public/office3d.js`.)
 

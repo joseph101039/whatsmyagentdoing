@@ -602,6 +602,34 @@ async function drawnLogos(target) {
    await qp.close();
    check('Qwen sessions resume with qwen --resume; delegate jobs get no resume button; the Qwen badge loads');
   }
+  {
+   // Muse took Qwen's place: it is in the legend and the filters, Qwen is in
+   // neither, and a browser that had saved the Qwen filter shows everyone
+   const mp=await context.newPage();await mp.goto(base);await stable(mp);
+   const list=[['muse:m1','m1','muse'],['claude:c1','c1','claude'],['qwen:q1','q1','qwen']].map(([key,id,agent])=>({key,id,agent,project:agent,cwd:"/p/it's",status:'thinking',lastEventAt:Date.now(),turnStartedAt:Date.now()}));
+   const m=await mp.evaluate(list=>{
+    onData({now:Date.now(),sessions:list});
+    const legend=[...document.querySelectorAll('#agentLegend span')].map(x=>x.textContent);
+    const filters=[...document.querySelectorAll('#agentSeg button')].map(x=>x.dataset.v);
+    const drawn=()=>[...office.people].filter(([,p])=>!p.leaving).map(([k])=>k).sort();
+    const all=drawn();
+    document.querySelector('#agentSeg button[data-v="muse"]').click();
+    const only=drawn();
+    return {legend,filters,all,only,cmd:resumeCmd(list[0]),name:AGENT_NAME.muse,badge:OFFICE_AGENT_BADGES.muse.image.complete&&OFFICE_AGENT_BADGES.muse.image.naturalWidth>0};
+   },list);
+   assert.deepEqual(m.legend,['Claude','Codex','Gemini','Muse']);
+   assert.deepEqual(m.filters,['all','claude','codex','gemini','muse']);
+   assert.deepEqual(m.all,['claude:c1','muse:m1','qwen:q1']);
+   assert.deepEqual(m.only,['muse:m1']);
+   assert.deepEqual([m.cmd,m.name,m.badge],["cd '/p/it'\\''s' && muse resume 'm1'",'Muse',true]);
+   assert.equal(await mp.evaluate(()=>state.agent),'muse');
+   await mp.evaluate(()=>store.set('agent','qwen'));
+   await mp.reload();await stable(mp);
+   assert.equal(await mp.evaluate(()=>state.agent),'all');
+   await screenshot(mp,'muse');
+   await mp.close();
+   check('Muse has its badge, legend entry, filter and resume command; Qwen keeps its badge only, and a saved Qwen filter falls back to all');
+  }
   assert.deepEqual(errors,[]);check('no uncaught browser errors');
   console.log('TOTAL',checks.length);
  } finally {

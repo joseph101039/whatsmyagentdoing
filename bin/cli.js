@@ -3,7 +3,7 @@
 
 const http = require('http');
 const { spawn } = require('child_process');
-const { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, QWEN_JOBS_DIR } = require('../src/watcher');
+const { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, MUSE_DIR, QWEN_DIR, QWEN_JOBS_DIR } = require('../src/watcher');
 const { DemoWatcher } = require('../src/demo');
 const scenes = require('../src/scenes');
 const updater = require('../src/update');
@@ -12,7 +12,7 @@ const { FeedSource } = require('../src/agentdeck');
 const pkg = require('../package.json');
 
 const HELP = `whatsmyagentdoing ${pkg.version}
-See what every Claude Code, Codex, Gemini CLI and Qwen Code agent on this machine is doing, live.
+See what every Claude Code, Codex, Gemini CLI and Muse Code agent on this machine is doing, live.
 
 Usage: node bin/cli.js [options]   (or /myoffice as a skill)
 
@@ -38,9 +38,10 @@ Reads (never writes):
   ${CLAUDE_DIR}
   ${CODEX_DIR}
   ${GEMINI_DIR}
+  ${MUSE_DIR}
   ${QWEN_DIR}
   ${QWEN_JOBS_DIR}
-Override with CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME / QWEN_HOME / LOCAL_LLM_STATE_DIR.`;
+Override with CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME / XDG_DATA_HOME / QWEN_HOME / LOCAL_LLM_STATE_DIR.`;
 
 function parseArgs(argv) {
   const o = { port: 4545, hours: 24, open: true, privacy: false, json: false, demo: false, stop: false, scenes: false, scene: null, removeScene: null, update: false,

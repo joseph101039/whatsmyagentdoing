@@ -18,6 +18,7 @@ process.env.CODEX_HOME = path.join(BASE, 'codex');
 process.env.T3CODE_HOME = path.join(BASE, 't3'); // never the developer's real T3 db
 process.env.GEMINI_CLI_HOME = path.join(BASE, 'gemini');
 process.env.QWEN_HOME = path.join(BASE, 'qwen');
+process.env.XDG_DATA_HOME = path.join(BASE, 'xdg'); // Muse sessions
 process.env.LOCAL_LLM_STATE_DIR = path.join(BASE, 'llm-state');
 const { Watcher } = require('../src/watcher');
 const { newSession, applyQwen } = require('../src/parsers');

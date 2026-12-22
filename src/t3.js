@@ -3,7 +3,7 @@
 // T3 Code keeps every thread it manages in a state db
 // (<T3CODE_HOME || ~/.t3>/userdata/statev2.sqlite, SQLite in WAL mode). Two
 // projection tables name each thread's title, its parent thread, and the
-// provider session behind it (the native id: a Claude/Codex/Qwen session id).
+// provider session behind it (the native id: a Claude/Codex/Muse/Qwen session id).
 // The caller's transcripts log the thread id of every thread they launched
 // through the t3 MCP; the watcher pairs the two to give sessions T3 titles,
 // parent links and an end-of-turn signal.
@@ -15,9 +15,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-// A provider value in the db -> the agent name the board uses. Anything else
-// (e.g. "qwentrunc") is ignored.
-const PROVIDERS = { claudeAgent: 'claude', codex: 'codex', qwen: 'qwen' };
+// What runs a thread -> the agent name the board uses. The provider column
+// holds the instance you configured (a second Claude account has its own
+// name, e.g. "claude-com"); the payload's driver names the kind behind it.
+// Qwen ran through a generic driver, so its instance name still counts.
+// Anything else (e.g. "qwentrunc") is ignored.
+const PROVIDERS = { claudeAgent: 'claude', codex: 'codex', qwen: 'qwen', muse: 'muse' };
 // the longest wait between retries while queries keep failing
 const RETRY_MAX_MS = 60_000;
 
@@ -28,6 +31,8 @@ const QUERY = `
          pt.provider AS provider,
          pt.status AS status,
          pt.updated_at AS updatedAt,
+         CASE WHEN json_valid(pt.payload_json)
+              THEN json_extract(pt.payload_json, '$.driver') END AS driver,
          CASE WHEN json_valid(pt.payload_json)
               THEN json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') END AS nativeId,
          t.title AS title,
@@ -106,7 +111,7 @@ class T3Store {
       const byThread = new Map();
       for (const r of sorted) {
         const nativeId = typeof r.nativeId === 'string' ? r.nativeId : null;
-        const agent = PROVIDERS[r.provider];
+        const agent = PROVIDERS[r.driver] || PROVIDERS[r.provider];
         if (!nativeId || !agent) continue;
         if (!byThread.has(r.threadId)) byThread.set(r.threadId, nativeId);
         if (byNative.has(nativeId)) continue;

@@ -10,7 +10,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
-const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, QWEN_JOB_TOOLS, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
+const { newSession, applyClaude, applyCodex, applyGemini, applyGeminiDocument, applyQwen, applyMuse, clearMuseTurn, QWEN_JOB_TOOLS, extractClaudeMeta, claudeTitle, graphemeCap, CLAUDE_META } = require('./parsers');
 const { T3Store } = require('./t3');
 
 const HEAD_BYTES = 128 * 1024;
@@ -58,6 +58,21 @@ const GEMINI_DIR = path.join(GEMINI_HOMES[0], 'tmp');
 const QWEN_DIR = path.join(process.env.QWEN_HOME || path.join(home, '.qwen'), 'projects');
 const LLM_STATE_DIR = process.env.LOCAL_LLM_STATE_DIR || path.join(process.env.XDG_STATE_HOME || path.join(home, '.local', 'state'), 'local-llm-delegate');
 const QWEN_JOBS_DIR = path.join(LLM_STATE_DIR, 'jobs');
+// Muse: <data>/muse/sessions/YYYY/MM/DD/<session id>/session.jsonl, a
+// subagent's in <parent>/subagent/<session id>/.
+const MUSE_DIR = path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'muse', 'sessions');
+// How long after Claude ran a Bash command a `muse exec` in it can still
+// start (a script may run several, one after the other).
+const MUSE_EXEC_WINDOW_MS = 60 * 60_000;
+// How often the day folders before the window are searched for a Muse session
+// that was taken up again.
+const MUSE_OLD_SCAN_MS = 60_000;
+// The records of a big Muse log's skipped middle that are read all the same:
+// a turn easily outgrows the tail, and these say where it started and what is
+// still open. What is left out — reasoning, output, inbox — is the bulk.
+const MUSE_MIDDLE = ['"kind":"metadata"', '"kind":"run_model"', '"kind":"started"', '"kind":"user_prompt_display"', '"session.name.changed"', '"kind":"assistant_tool_calls_committed"',
+  '"kind":"tool_result_batch_committed"', '"kind":"tool_batch_effect"', '"kind":"approval"', '"kind":"assistant_message_committed"', '"kind":"terminal"'];
+const MIDDLE_CHUNK = 4 * 1024 * 1024;
 // A job's terminal status in its state.json, as the status its session ends
 // in. A cut-off or failed job is reported to the Claude session that started
 // it, so it never lands in "needs you"; a failure keeps its message.
@@ -112,17 +127,19 @@ function findQwenParent(jobId, files) {
 // A Qwen CLI session writes chats/<id>.runtime.json when its process starts.
 // A pid that is gone — or reused by a newer process — means the session
 // ended without a turn_result (crash, killed terminal…). One batched ps per
-// tick answers it; the result is cached per pid for QWEN_PS_TTL_MS.
-const QWEN_PS_TTL_MS = 5000;
+// tick answers it; the result is cached per pid for PS_TTL_MS.
+const PS_TTL_MS = 5000;
 // The runtime file is written by the process itself, so its own start is at
 // or just before started_at; a pid reused later starts clearly after it.
-const QWEN_START_SLOP_MS = 2000;
+const START_SLOP_MS = 2000;
 // a finished qwen session with no process or T3 thread to show it running
 // leaves the office after this much quiet
 const QWEN_UNTRACKED_LEAVE_MS = 30 * 60_000;
 const QWEN_ENDED = new Set(['done', 'idle', 'interrupted']);
 // comm= prints the executable path on macOS: match its basename only
 const QWEN_COMM_RE = /^(node|qwen.*)$/i;
+// The Muse binary carries its version: muse-bin-1.5.1-R11278.1
+const MUSE_COMM_RE = /^muse/i;
 // macOS pid_max; a larger pid makes ps fail the whole batch ("process id too
 // large"), so such a pid is never queried and counts as gone
 const PID_MAX = 99999;
@@ -189,6 +206,17 @@ function statSafe(f) {
 
 function pathMissing(err) {
   return err.code === 'ENOENT' || err.code === 'ENOTDIR';
+}
+
+// Which version of a Muse session's lock is on disk ('none' when there is no
+// file); a null stamp when it could not be read, which says nothing.
+function lockStamp(file) {
+  try {
+    const st = fs.statSync(file);
+    return { st, stamp: `${st.ino}:${st.mtimeMs}:${st.size}` };
+  } catch (err) {
+    return { st: null, stamp: pathMissing(err) ? 'none' : null };
+  }
 }
 
 function fileMissing(file) {
@@ -296,26 +324,91 @@ function qwenFiles(sinceMs) {
   return out;
 }
 
-function codexFiles(sinceMs) {
-  // sessions/YYYY/MM/DD/rollout-*.jsonl — only walk days inside the window.
+// The day folders (<root>/YYYY/MM/DD) inside the window.
+function dayDirs(root, sinceMs) {
   const out = [];
   const cutoff = new Date(sinceMs - 86400000);
   const key = (y, m, d) => `${y}-${m}-${d}`;
   const minKey = key(cutoff.getFullYear(), String(cutoff.getMonth() + 1).padStart(2, '0'), String(cutoff.getDate()).padStart(2, '0'));
-  for (const y of ls(CODEX_DIR)) {
+  for (const y of ls(root)) {
     if (!y.isDirectory()) continue;
-    for (const m of ls(path.join(CODEX_DIR, y.name))) {
+    for (const m of ls(path.join(root, y.name))) {
       if (!m.isDirectory()) continue;
-      for (const d of ls(path.join(CODEX_DIR, y.name, m.name))) {
-        if (!d.isDirectory() || key(y.name, m.name, d.name) < minKey) continue;
-        const dir = path.join(CODEX_DIR, y.name, m.name, d.name);
-        for (const f of ls(dir)) {
-          if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
-          const id = (f.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/) || [])[1] || f.name;
-          out.push({ agent: 'codex', file: path.join(dir, f.name), id });
-        }
+      for (const d of ls(path.join(root, y.name, m.name))) {
+        if (d.isDirectory() && key(y.name, m.name, d.name) >= minKey) out.push(path.join(root, y.name, m.name, d.name));
       }
     }
+  }
+  return out;
+}
+
+function codexFiles(sinceMs) {
+  // sessions/YYYY/MM/DD/rollout-*.jsonl — only walk days inside the window.
+  const out = [];
+  for (const dir of dayDirs(CODEX_DIR, sinceMs)) {
+    for (const f of ls(dir)) {
+      if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+      const id = (f.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/) || [])[1] || f.name;
+      out.push({ agent: 'codex', file: path.join(dir, f.name), id });
+    }
+  }
+  return out;
+}
+
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+// The session folders in dir (only those logged to since sinceMs, when
+// given), and the subagents each keeps in its own <session>/subagent folder
+// (they can have subagents too).
+function museSessions(dir, parentId, out, sinceMs = null) {
+  for (const e of ls(dir)) {
+    if (!e.isDirectory() || !UUID_RE.test(e.name)) continue;
+    const c = { agent: 'muse', file: path.join(dir, e.name, 'session.jsonl'), id: e.name };
+    if (parentId) c.parentId = parentId;
+    if (sinceMs === null || (statSafe(c.file) || { mtimeMs: -1 }).mtimeMs >= sinceMs) out.push(c);
+    museSessions(path.join(dir, e.name, 'subagent'), e.name, out, sinceMs);
+  }
+  return out;
+}
+
+function museFiles(sinceMs) {
+  const out = [];
+  for (const dir of dayDirs(MUSE_DIR, sinceMs)) museSessions(dir, null, out);
+  return out;
+}
+
+// A session keeps the day folder it started in, so one taken up again days
+// later (an old T3 thread, `muse resume`) sits in a folder before the window.
+function museOldFiles(sinceMs) {
+  const recent = new Set(dayDirs(MUSE_DIR, sinceMs));
+  const out = [];
+  for (const dir of dayDirs(MUSE_DIR, 0)) if (!recent.has(dir)) museSessions(dir, null, out, sinceMs);
+  return out;
+}
+
+// The whole lines of file between start and end that hold one of the needles.
+function linesWith(file, start, end, needles) {
+  const out = [];
+  let carry = null;
+  for (let pos = start; pos < end; pos += MIDDLE_CHUNK) {
+    const buf = readBytes(file, pos, Math.min(end, pos + MIDDLE_CHUNK));
+    const data = carry ? Buffer.concat([carry, buf]) : buf;
+    const last = pos + MIDDLE_CHUNK >= end ? data.length : data.lastIndexOf(0x0a) + 1;
+    const found = new Set();
+    for (const needle of needles) {
+      for (let i = data.indexOf(needle); i !== -1 && i < last;) {
+        const from = data.lastIndexOf(0x0a, i) + 1;
+        const nl = data.indexOf(0x0a, i);
+        found.add(from);
+        if (nl === -1) break;
+        i = data.indexOf(needle, nl);
+      }
+    }
+    for (const from of [...found].sort((a, b) => a - b)) {
+      const nl = data.indexOf(0x0a, from);
+      out.push(data.subarray(from, nl === -1 ? data.length : nl).toString('utf8'));
+    }
+    carry = Buffer.from(data.subarray(last));
   }
   return out;
 }
@@ -357,6 +450,7 @@ class Watcher extends EventEmitter {
     this.codexIndexMtime = 0;
     this.codexImportsStamp = null;
     this.lastScan = 0;
+    this.museOld = { at: 0, list: [] };
     this.candidates = [];
     // Files last seen older than the window: most of the history. They are
     // re-checked on the 5s directory scan only, not stat'ed every second.
@@ -486,7 +580,9 @@ class Watcher extends EventEmitter {
     let scanned = false;
     if (now - this.lastScan > 5000) {
       this.lastScan = now;
-      this.candidates = [...claudeFiles(), ...codexFiles(since), ...geminiFiles(), ...qwenFiles(since)];
+      if (now - this.museOld.at >= MUSE_OLD_SCAN_MS) this.museOld = { at: now, list: museOldFiles(since) };
+      const files = [...claudeFiles(), ...codexFiles(since), ...geminiFiles(), ...museFiles(since), ...this.museOld.list, ...qwenFiles(since)];
+      this.candidates = files;
       this.cold.clear();
       scanned = true;
     }
@@ -501,7 +597,7 @@ class Watcher extends EventEmitter {
       try {
         if (this.track(c, pinned ? -Infinity : since)) changed = true;
       } catch (err) {
-        if (c.agent === 'qwen' && pathMissing(err)) {
+        if ((c.agent === 'qwen' || c.agent === 'muse') && pathMissing(err)) {
           if (this.trackers.delete(c.file)) changed = true;
         } else {
           this.failed.set(c.file, now + 60000);
@@ -511,8 +607,8 @@ class Watcher extends EventEmitter {
     }
 
     for (const [file, t] of this.trackers) {
-      // Deleted Qwen logs disappear from candidates at the next scan.
-      if (scanned && t.session.agent === 'qwen' && fileMissing(file)) {
+      // Deleted Qwen and Muse logs disappear from candidates at the next scan.
+      if (scanned && (t.session.agent === 'qwen' || t.session.agent === 'muse') && fileMissing(file)) {
         this.trackers.delete(file);
         changed = true;
         continue;
@@ -527,6 +623,7 @@ class Watcher extends EventEmitter {
 
     if (this.backfills.size && this.runBackfills()) changed = true;
     if (this.loadQwenRuntime(now)) changed = true;
+    if (this.loadMuseLocks(now)) changed = true;
 
     if (changed) this.emit('change');
   }
@@ -608,7 +705,7 @@ class Watcher extends EventEmitter {
     if (c.parentId) { session.parentId = c.parentId; session.subagent = true; }
     session.mtime = st.mtimeMs;
     if (c.agent === 'gemini') session.geminiProject = c.project;
-    const apply = { claude: applyClaude, codex: applyCodex, gemini: applyGemini, qwen: applyQwen }[c.agent];
+    const apply = { claude: applyClaude, codex: applyCodex, gemini: applyGemini, qwen: applyQwen, muse: applyMuse }[c.agent];
     if (c.jobId) {
       // A dispatched job runs in its own worktree; the request names the real
       // repo and the first line of the instruction is its task. Read before
@@ -654,15 +751,20 @@ class Watcher extends EventEmitter {
       // the moment any later line (tail or live) sets it, whatever its value.
       if (c.agent === 'claude' && !c.parentId) t.fromHead = new Set(CLAUDE_META.filter((k) => session[k] != null));
       const tail = readBytes(c.file, st.size - TAIL_BYTES, st.size);
+      // The range skipped runs from the line the head cut off to the end of
+      // the one the tail dropped, so both edge lines are read whole.
+      const nl = tail.indexOf(0x0a);
+      const start = head.lastIndexOf(0x0a) + 1;
+      const end = nl === -1 ? st.size - TAIL_BYTES : st.size - TAIL_BYTES + nl + 1;
+      if (c.agent === 'muse') {
+        for (const line of linesWith(c.file, start, end, MUSE_MIDDLE)) {
+          try { applyMuse(session, JSON.parse(line)); } catch {}
+        }
+      }
       this.feed(t, tail.toString('utf8'), false, true);
       // The stage marker and the names may sit only in the skipped middle.
-      // The range runs from the line the head cut off to the end of the one
-      // the tail dropped, so both edge lines are read whole.
       this.backfills.delete(c.file);
       if (c.agent === 'claude' && !c.parentId) {
-        const nl = tail.indexOf(0x0a);
-        const start = head.lastIndexOf(0x0a) + 1;
-        const end = nl === -1 ? st.size - TAIL_BYTES : st.size - TAIL_BYTES + nl + 1;
         if (end > start) this.backfills.set(c.file, { t, start, end, pos: end, carry: null, read: 0 });
         else delete t.fromHead;
       }
@@ -718,7 +820,7 @@ class Watcher extends EventEmitter {
           t.rt.stale = true;
           if (this.liftRuntimeDeath(s)) changed = true;
         }
-        if (t.rt.dead || t.rt.stale || now - t.rt.checkedAt < QWEN_PS_TTL_MS) continue;
+        if (t.rt.dead || t.rt.stale || now - t.rt.checkedAt < PS_TTL_MS) continue;
       } else {
         // a half-written runtime file is retried on the next tick
         let rt;
@@ -743,7 +845,7 @@ class Watcher extends EventEmitter {
       // a start time ps printed but we cannot read decides nothing
       if (got && !Number.isFinite(got.startAt)) continue;
       const same = got && t.rt.startedAt !== null
-        && got.startAt <= t.rt.startedAt + QWEN_START_SLOP_MS && QWEN_COMM_RE.test(got.comm);
+        && got.startAt <= t.rt.startedAt + START_SLOP_MS && QWEN_COMM_RE.test(got.comm);
       const s = t.session;
       if (same) {
         if (this.liftRuntimeDeath(s)) changed = true; // alive: the clock still applies
@@ -761,6 +863,76 @@ class Watcher extends EventEmitter {
         if (s.qwenPending) s.qwenPending.clear();
         changed = true;
       }
+    }
+    return changed;
+  }
+
+  // Muse sessions: .session.lock beside the log says who runs the session.
+  // The process that holds it writes its pid there and empties the file on a
+  // clean exit; one that was killed leaves its pid behind. So a held lock
+  // with a living Muse behind it is a session that is present — whatever the
+  // clock says, since its log is written as things happen — and anything
+  // else is a session that is over, until someone takes the lock again
+  // (`muse resume`, or the next turn in T3). Checked when the lock changes
+  // and every 5 s while held. A ps that could not run decides nothing.
+  // Returns true when some session changed.
+  loadMuseLocks(now) {
+    let changed = false;
+    const batch = [];
+    for (const [file, t] of this.trackers) {
+      if (t.session.agent !== 'muse') continue;
+      const lock = path.join(path.dirname(file), '.session.lock');
+      const { stamp, st } = lockStamp(lock);
+      if (!stamp) continue; // unreadable right now: neither held nor released
+      if (!t.lock || t.lock.stamp !== stamp) {
+        let pid = null;
+        if (st && st.size) {
+          let text;
+          try { text = readRange(lock, 0, Math.min(st.size, META_MAX_BYTES)); } catch { continue; }
+          const m = text.match(/^pid=(\d+)\r?\n/m);
+          // caught half-written: read again on the next tick
+          if (!m) continue;
+          pid = Number(m[1]);
+        }
+        t.lock = { file: lock, stamp, pid, takenAt: st ? st.mtimeMs : 0, held: pid !== null, checkedAt: 0 };
+        // someone took the session up again; the ps below confirms it
+        if (t.lock.held && t.session.alive === false) { delete t.session.alive; changed = true; }
+      }
+      if (!t.lock.held) { if (this.museOver(t, file)) changed = true; continue; }
+      if (now - t.lock.checkedAt >= PS_TTL_MS) batch.push([file, t]);
+    }
+    if (!batch.length) return changed;
+    const found = runPsQuery(this.psQuery, batch.map(([, t]) => t.lock.pid));
+    for (const [file, t] of batch) {
+      t.lock.checkedAt = now;
+      // a lock that changed while ps ran is looked at on the next tick
+      if (found === null || lockStamp(t.lock.file).stamp !== t.lock.stamp) continue;
+      const got = found.get(t.lock.pid);
+      if (got && !Number.isFinite(got.startAt)) continue;
+      // the lock is written by the process itself, so a process that started
+      // after it is another one wearing the pid
+      if (got && got.startAt <= t.lock.takenAt + START_SLOP_MS && MUSE_COMM_RE.test(got.comm)) {
+        if (t.session.alive !== true) { t.session.alive = true; changed = true; }
+      } else {
+        t.lock.held = false;
+        if (this.museOver(t, file)) changed = true;
+      }
+    }
+    return changed;
+  }
+
+  // Nobody runs this session any more. A turn still open was cut off — but
+  // only once the log is read to its end: a clean exit writes the turn's end
+  // first, and this tick may have read the log before that.
+  museOver(t, file) {
+    const s = t.session;
+    let changed = s.alive !== false;
+    s.alive = false;
+    if (JOB_LIVE.has(s.status) && (statSafe(file) || { size: t.offset }).size <= t.offset) {
+      clearMuseTurn(s);
+      s.status = 'interrupted';
+      s.activity = null;
+      changed = true;
     }
     return changed;
   }
@@ -862,7 +1034,8 @@ class Watcher extends EventEmitter {
     // an imported thread's row was written when it was imported, which says
     // nothing about the session's turn
     const imported = typeof info.threadId === 'string' && info.threadId.startsWith('import:');
-    if (!imported && info.status === 'idle' && Number.isFinite(at) && at >= (s.lastEventAt || 0)
+    // Muse logs the end of every turn itself, and its lock tells when it dies
+    if (s.agent !== 'muse' && !imported && info.status === 'idle' && Number.isFinite(at) && at >= (s.lastEventAt || 0)
       && (s.status === 'thinking' || s.status === 'tool' || s.status === 'typing')) {
       s.status = 'done';
       s.activity = null;
@@ -1003,6 +1176,7 @@ class Watcher extends EventEmitter {
         if (parent) { s.parentId = parent; s.spawnedBy = 'claude'; }
       }
       const c = { ...s };
+      if (c.agent === 'muse') c.title = c.museTitle || this.t3TitleFor(c);
       // Without a rename of its own (Codex: /rename; Claude: custom-title —
       // not an agent name, suggested or AI title, or first line) the T3
       // thread's name stands in. Qwen's is resolved in loadTitle.
@@ -1023,6 +1197,7 @@ class Watcher extends EventEmitter {
         if (nativeId) linkParent(byId.get(nativeId), s, byId);
       }
     }
+    this.linkMuseExecs(copies, byId);
     const now = Date.now();
     for (const c of copies) {
       this.applyT3(c, byId);
@@ -1031,6 +1206,42 @@ class Watcher extends EventEmitter {
       out.push(c);
     }
     return out;
+  }
+
+  // A `muse exec` that Claude ran in Bash belongs to that Claude session. The
+  // command names the session (--session-id, maybe one that exists already)
+  // or carries the whole prompt, and ran within the hour before it started;
+  // each call starts one session. Not linked: a prompt read from a file or
+  // stdin, one that several Claude sessions could have sent, a session T3
+  // manages (T3 knows its parent), and a command in the part of a big Claude
+  // log that is skipped when the board opens it.
+  linkMuseExecs(copies, byId) {
+    const byKey = new Map(); // "id:…" or "prompt:…" -> calls
+    const add = (key, x) => { const l = byKey.get(key); if (l) l.push(x); else byKey.set(key, [x]); };
+    for (const s of copies) {
+      if (s.agent !== 'claude' || !Array.isArray(s.museExecs)) continue;
+      for (const x of s.museExecs) {
+        add(x.id ? `id:${x.id}` : `prompt:${x.prompt}`, { s, at: x.at, workspace: x.workspace, used: false });
+      }
+    }
+    if (!byKey.size) return;
+    // macOS keeps /tmp and /var under /private
+    const dir = (p) => String(p || '').replace(/^\/private(?=\/)/, '').replace(/\/+$/, '');
+    const latest = (key, c, starts) => {
+      const could = (byKey.get(key) || []).filter((x) => !x.used
+        && starts.some((at) => at && at >= x.at && at - x.at <= MUSE_EXEC_WINDOW_MS)
+        && (!x.workspace || !c.cwd || dir(x.workspace) === dir(c.cwd)));
+      if (could.some((x) => x.s !== could[0].s)) return null;
+      return could.reduce((best, x) => (best && best.at >= x.at ? best : x), null);
+    };
+    const free = copies.filter((c) => c.agent === 'muse' && !c.parentId && c.startedAt && !this.t3.byNative.has(c.id));
+    for (const c of free.sort((a, b) => a.startedAt - b.startedAt)) {
+      const x = latest(`id:${c.id.toLowerCase()}`, c, [c.startedAt, c.turnStartedAt])
+        || (c.museFirstPrompt ? latest(`prompt:${c.museFirstPrompt}`, c, [c.startedAt]) : null);
+      if (!x) continue;
+      x.used = true;
+      linkParent(c, x.s, byId);
+    }
   }
 
   // A finished qwen session that nothing shows running leaves the office.
@@ -1078,4 +1289,4 @@ class Watcher extends EventEmitter {
   }
 }
 
-module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, QWEN_JOBS_DIR, defaultPsQuery, linkParent };
+module.exports = { Watcher, CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, MUSE_DIR, QWEN_DIR, QWEN_JOBS_DIR, defaultPsQuery, linkParent };

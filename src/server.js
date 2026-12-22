@@ -88,7 +88,7 @@ function view(s, now, { privacy }, deck, procs) {
     // procs: one batched, cached ps lookup for the rows that pass the cheap checks
     out.closable = !!row && out.alive === true && !precheck(row) && canClose(row, procs.get(row.agentPid), now).ok;
   } else if (s.alive === false) {
-    // logs only: a session the logs themselves know has ended (a Qwen CLI
+    // logs only: a session the logs themselves know has ended (a Muse or Qwen CLI
     // whose process is gone) still leaves its seat
     out.alive = false;
   }
