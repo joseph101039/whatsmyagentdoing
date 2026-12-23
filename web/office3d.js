@@ -23,6 +23,9 @@ const STATUS_COLOR = {
 };
 const CHAR_HEIGHT = 0.92; // world units (≈ tiles)
 const WALL_H = 2.4;
+// Where the built-in office is first seen from: low, almost straight at the
+// back wall. Scene packs are built to be seen from the corner instead.
+const OFFICE_VIEW = { azimuth: 0.143, polar: 1.25, zoom: 1.2 };
 const SIT_FORWARD = 0.16;
 
 // Turn a scene manifest into the floor plan the shared simulation uses:
@@ -960,9 +963,10 @@ export class Office3D extends window.Office {
     const center = new THREE.Vector3(W / 2, 0.6, D / 2);
     if (reset || !this.fitted) {
       const dist = 40;
-      this.camera.position.set(center.x + dist * 0.62, center.y + dist * 0.58, center.z + dist * 0.62);
+      if (this.plan.scene) this.camera.position.set(center.x + dist * 0.62, center.y + dist * 0.58, center.z + dist * 0.62);
+      else this.camera.position.setFromSphericalCoords(dist, OFFICE_VIEW.polar, OFFICE_VIEW.azimuth).add(center);
       this.controls.target.copy(center);
-      this.camera.zoom = this.small ? 1 : 1.25;
+      this.camera.zoom = this.startZoom;
       this.fitted = true;
     }
     this.camera.lookAt(this.controls.target);
@@ -978,6 +982,8 @@ export class Office3D extends window.Office {
     let w = (maxX - minX) * 1.06, h = (maxY - minY) * 1.1;
     // Leave room for screen-space badges and bubbles in a small window.
     if (this.small) h *= this.ch / Math.max(80, this.ch - 48);
+    // The closer start may cut off the sides, not heads or feet.
+    if (!this.plan.scene) h *= this.startZoom;
     if (w / h > aspect) h = w / aspect; else w = h * aspect;
     const cxv = (minX + maxX) / 2, cyv = (minY + maxY) / 2;
     Object.assign(this.camera, { left: cxv - w / 2, right: cxv + w / 2, top: cyv + h / 2, bottom: cyv - h / 2 });
@@ -992,6 +998,7 @@ export class Office3D extends window.Office {
   }
 
   get small() { return this.ch < 320; }
+  get startZoom() { return this.small ? 1 : this.plan.scene ? 1.25 : OFFICE_VIEW.zoom; }
 
   resize() {
     const wasSmall = this.ch === undefined ? undefined : this.small;
@@ -1002,7 +1009,7 @@ export class Office3D extends window.Office {
     this.gl.domElement.style.height = this.ch + 'px';
     if (!this.room) return;
     // Crossing the small-window threshold changes the default zoom too.
-    if (this.fitted && wasSmall !== undefined && wasSmall !== this.small) this.camera.zoom = this.small ? 1 : 1.25;
+    if (this.fitted && wasSmall !== undefined && wasSmall !== this.small) this.camera.zoom = this.startZoom;
     this.fitCamera3D(false);
   }
 
