@@ -76,8 +76,12 @@ export class NativeOffice {
     const text = (v) => (v == null ? '' : String(v));
     const slim = list.map((s) => {
       const o = {
-        key: s.key, agent: s.agent, status: s.status, activity: s.activity, tool: s.tool, subagent: s.subagent, parentId: s.parentId, spawnedBy: s.spawnedBy, id: s.id,
-        startedAt: s.startedAt, lastEventAt: s.lastEventAt, task: s.task, stage: s.stage, delegating: s.delegating, bgTasks: s.bgTasks,
+        key: s.key, agent: s.agent, status: s.status, tool: s.tool, subagent: s.subagent, parentId: s.parentId, spawnedBy: s.spawnedBy,
+        startedAt: s.startedAt, lastEventAt: s.lastEventAt, stage: s.stage, delegating: s.delegating, bgTasks: s.bgTasks,
+        // Labels show the tool's name, not its arguments, and the start of
+        // a subagent's task.
+        activity: s.activity ? s.activity.split(/[:\s]/)[0] : s.activity,
+        task: s.subagent && s.task ? text(s.task).replace(/\s+/g, ' ').trim().slice(0, 60) : null,
         // Functions cannot cross over, their answers can.
         label: text(this.label(s)), delegatingText: this.delegatingLabel ? text(this.delegatingLabel(s)) : '',
       };
@@ -128,7 +132,7 @@ export class NativeOffice {
   flush() { const e = this.moved; this.moved = null; if (e && !this.dead) this.post('move', e, true); }
   post(kind, e, flushed) {
     if (!flushed) this.flush(); // keep the order of moves and presses
-    send({ type: 'pointer', gen: this.gen, kind, x: e.clientX, y: e.clientY, pans: e.button === 2 || e.shiftKey || e.metaKey || e.ctrlKey });
+    send({ type: 'pointer', gen: this.gen, kind, x: e.clientX, y: e.clientY, pans: e.button === 2 || e.shiftKey || e.metaKey || e.ctrlKey, clicks: e.button === 0 });
   }
 
   wheel(e, dy) {

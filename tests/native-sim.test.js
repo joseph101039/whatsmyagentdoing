@@ -9,7 +9,9 @@ const ROOT = path.join(__dirname, '..');
 // office.js in a context of its own, with just enough browser around it.
 function load({ dark = false } = {}) {
   const target = () => ({ addEventListener() {}, removeEventListener() {} });
-  const box = { console, dark };
+  const box = { console, dark, wall: 0 };
+  // The story's clock: real time would let a busy machine change the story.
+  box.Date = class extends Date { static now() { return box.wall; } };
   box.window = box.globalThis = box;
   Object.assign(box, target(), {
     performance: { now: () => 0 }, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, setTimeout: () => 0, clearTimeout() {}, devicePixelRatio: 1,
@@ -20,6 +22,7 @@ function load({ dark = false } = {}) {
   vm.createContext(box);
   for (const f of ['public/office.js', 'public/office-native-sim.js', 'scripts/office-scenario.js']) vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), box, { filename: f });
   const S = box.OfficeScenario;
+  box.wall = S.START;
   const context = () => { const c = S.recorder(), begin = c.begin; c.begin(() => 1); return new Proxy(c, { get: (o, k) => (k === 'begin' ? () => begin((font, t) => t.length * 7) : o[k]), set: (o, k, v) => { o[k] = v; return true; } }); };
   const element = () => ({ ...target(), style: {}, classList: { add() {}, remove() {}, toggle() {} }, appendChild() {}, remove() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1100, height: 700 }), getContext: context });
   box.document = { ...target(), createElement: element, hidden: false };
@@ -38,6 +41,7 @@ function play(box, Kind, move, each) {
   let r = 0, m = 0;
   for (let i = 0; i < S.SECONDS * S.FPS; i++) {
     const at = i / S.FPS;
+    box.wall = S.START + Math.round(at * 1000);
     while (r < S.rosters.length && S.rosters[r][0] <= at) o.update(S.rosters[r++][1]);
     while (m < S.mouse.length && S.mouse[m][0] <= at) Object.assign(o, S.mouse[m++][1]);
     each(o, at, move(o, at * 1000));

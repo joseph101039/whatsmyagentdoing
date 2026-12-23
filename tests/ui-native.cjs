@@ -11,6 +11,7 @@ const now = Date.now();
 const sessions = [
   { key: 'claude:one', id: 'one', agent: 'claude', project: 'one-project', title: '第一個', status: 'thinking', prompt: 'SECRET prompt', reply: 'SECRET reply', error: 'SECRET error', alive: true },
   { key: 'codex:two', id: 'two', agent: 'codex', project: 'two-project', status: 'waiting', delegating: 2 },
+  { key: 'codex:three', id: 'SECRET id', agent: 'codex', project: 'three-project', status: 'tool', activity: 'Bash: SECRET command', task: `補上第三個 session 的  測試${'，還有很多說明'.repeat(9)} SECRET rest`, subagent: true, parentId: 'two', spawnedBy: 'codex' },
 ].map((s) => ({ ...s, lastEventAt: now, startedAt: now, turnStartedAt: now }));
 
 const checks = [];
@@ -59,10 +60,12 @@ const check = (name) => { checks.push(name); console.log('PASS', name); };
         const box = all.find((m) => m.type === 'layout');
         assert.ok(box.w > 500 && box.h > 200 && box.radius > 5 && /^#|^rgb/.test(box.panel) && box.dark === false, JSON.stringify(box));
         const list = JSON.parse((await of(page, 'sessions')).at(-1).json);
-        assert.deepEqual(list.map((s) => [s.key, s.label, 'alive' in s]), [['claude:one', '第一個', true], ['codex:two', 'two-project', false]]);
+        assert.deepEqual(list.map((s) => [s.key, s.label, 'alive' in s]), [['claude:one', '第一個', true], ['codex:two', 'two-project', false], ['codex:three', 'three-project', false]]);
+        assert.equal(list[2].activity, 'Bash');
+        assert.ok(list[2].task.startsWith('補上第三個 session 的 測試'));
         assert.ok(list[1].delegatingText.length > 0);
         assert.ok(!JSON.stringify(all).includes('SECRET'));
-        check('the app gets the box, the people and their texts, and no prompts or replies');
+        check('the app gets the box, the people and their texts, and no prompts, replies, commands or whole tasks');
 
         const count = (await of(page, 'sessions')).length;
         await page.evaluate(() => { render(); render(); });
@@ -113,10 +116,15 @@ const check = (name) => { checks.push(name); console.log('PASS', name); };
         await page.evaluate(() => { state.quality = 'high'; syncControls(); makeOffice(); });
         await page.waitForFunction(() => officeKind === 'native:office' && !officeEl.classList.contains('loading') && sent.at(-1).gen === 2);
         check('2D takes over and gives back; the page is only transparent in between');
+        await page.evaluate(() => { for (const q of ['mid', 'high', 'mid', 'high']) { state.quality = q; makeOffice(); } });
+        await page.waitForFunction(() => !officeEl.classList.contains('loading') && sent.at(-1).gen === 3);
+        await page.waitForTimeout(300);
+        assert.deepEqual((await of(page, 'mount')).map((m) => m.gen), [2, 3]);
+        check('changing your mind while it loads makes one office, not two');
 
-        await event('failed', { reason: 'late' }, 2);
+        await event('failed', { reason: 'late' }, 3);
         await webgl(page);
-        assert.deepEqual(await page.evaluate(() => [officeKind, state.quality, store.get('quality', ''), sent.filter((m) => m.type === 'unmount').length]), ['high:office', 'high', 'high', 2]);
+        assert.deepEqual(await page.evaluate(() => [officeKind, state.quality, store.get('quality', ''), sent.filter((m) => m.type === 'unmount').length]), ['high:office', 'high', 'high', 3]);
         await page.evaluate(() => { state.quality = 'mid'; makeOffice(); state.quality = 'high'; makeOffice(); });
         await webgl(page);
         assert.equal(await page.evaluate(() => officeKind), 'high:office');

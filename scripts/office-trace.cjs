@@ -6,7 +6,8 @@
 //        node scripts/office-trace.cjs --native <dir>          (compare the
 //          rules AgentDeck's native renderer runs with a recording)
 // Without scenes it records the built-in office and the four scene packs, and
-// stops if one is not installed.
+// stops if one is not installed. OFFICE_HOUR=6 and OFFICE_DARK=1 record another
+// time of day and the dark colours.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -147,6 +148,12 @@ async function record(scene) {
       // Read straight after drawing, before the browser clears the WebGL buffer.
       const c = document.createElement('canvas'), g = c.getContext('2d'), gl = o.gl.domElement;
       c.width = gl.width; c.height = gl.height;
+      // The bare room too, which is what other renderers are compared with.
+      g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--panel');
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(gl, 0, 0);
+      pictures[`${t}-room`] = c.toDataURL('image/png').split(',')[1];
+      g.clearRect(0, 0, c.width, c.height);
       g.drawImage(gl, 0, 0); g.drawImage(o.canvas, 0, 0, c.width, c.height);
       pictures[t] = c.toDataURL('image/png').split(',')[1];
     }
@@ -217,6 +224,8 @@ async function main() {
   if (native && !rest[0]) throw new Error('usage: office-trace.cjs --native <recorded dir>');
   if (!native && fs.existsSync(first) && fs.readdirSync(first).length) throw new Error(`${first} is not empty; old recordings would mix in`);
   process.env.WMAD_NO_UPDATE_CHECK = '1';
+  const hour = Number(process.env.OFFICE_HOUR ?? 12), dark = !!process.env.OFFICE_DARK;
+  globalThis.OFFICE_HOUR = hour;
   require('./office-scenario.js');
   const S = globalThis.OfficeScenario;
   const { chromium } = require('playwright');
@@ -231,8 +240,9 @@ async function main() {
   let code = 0;
   try {
     await Promise.all(scenes.map(async (scene) => {
-      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: 'light', timezoneId: S.TIME_ZONE });
+      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: dark ? 'dark' : 'light', timezoneId: S.TIME_ZONE });
       page.on('pageerror', (e) => console.error(scene, String(e)));
+      await page.addInitScript(`globalThis.OFFICE_HOUR = ${hour};`);
       await page.addInitScript({ path: path.join(__dirname, 'office-scenario.js') });
       await page.addInitScript(fakeClock);
       await page.goto(`http://127.0.0.1:${server.address().port}/?view=office&quality=mid`);
@@ -248,7 +258,7 @@ async function main() {
       console.log(scene, JSON.stringify(seen));
     }));
     // Written last: a folder without it is an unfinished recording.
-    if (!native) fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE }));
+    if (!native) fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE, start: S.START, dark }));
   } finally { await browser.close(); server.close(); server.closeAllConnections?.(); }
   return code;
 }

@@ -810,6 +810,7 @@ function setLoading(on, text) {
 // Inside AgentDeck the app can draw the built-in 3D office itself. Once that
 // fails, this page stays with WebGL until it is loaded again.
 let nativeFailed = false;
+let making = 0; // changing your mind twice while files load leaves only the last
 async function makeOffice() {
   const high = state.quality === 'high';
   const scene = high && state.scene !== 'office' && state.scenes.some((x) => x.id === state.scene) ? state.scene : 'office';
@@ -817,6 +818,7 @@ async function makeOffice() {
   const kind = native ? 'native:office' : high ? `high:${scene}` : 'mid';
   if (kind === officeKind) return;
   officeKind = kind;
+  const turn = ++making;
   setLoading(true, high ? L.loading3d : L.loading2d);
   let Cls = window.Office;
   const opts = { ...officeOpts, showAgent: state.showAgent };
@@ -825,11 +827,11 @@ async function makeOffice() {
   if (native) {
     try {
       const m = await import('/office-native.js');
-      if (officeKind !== kind) return;
+      if (turn !== making) return;
       if (!m.nativeAllowed()) throw new Error('the app is not listening');
       Cls = m.NativeOffice;
-      opts.onFailed = () => { if (officeKind === kind) withoutNative(); };
-    } catch (e) { console.error(e); if (officeKind === kind) withoutNative(); return; }
+      opts.onFailed = () => { if (turn === making) withoutNative(); };
+    } catch (e) { console.error(e); if (turn === making) withoutNative(); return; }
   } else if (high) {
     try {
       Cls = (await import('/office3d.js')).Office3D;
@@ -838,7 +840,7 @@ async function makeOffice() {
         opts.scene = { ...m, base: `/scenes/${scene}/` };
       }
     } catch (e) { console.error(e); Cls = window.Office; }
-    if (officeKind !== kind) return;
+    if (turn !== making) return;
   }
   if (office) office.destroy();
   let mine;
@@ -855,7 +857,7 @@ async function makeOffice() {
   office.delegatingLabel = waitLabel;
   render();
   const ok = await mine.ready;
-  if (office !== mine || (native && officeKind !== kind)) return;
+  if (office !== mine || (native && turn !== making)) return;
   if (!ok && high) {
     // 3D failed (no WebGL, missing files…): fall back to the 2D office.
     setLoading(true, L.failed3d);

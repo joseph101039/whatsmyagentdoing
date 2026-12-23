@@ -4,7 +4,8 @@
 (() => {
   const AGENTS = ['claude', 'codex', 'gemini', 'muse'];
   const BUSY = ['thinking', 'tool', 'typing', 'waiting', 'error'];
-  const START = Date.UTC(2026, 0, 5, 4, 0, 0); // wall clock at second 0
+  // Wall clock at second 0: noon, or OFFICE_HOUR for another time of day.
+  const START = Date.UTC(2026, 0, 5, 4, 0, 0) + ((globalThis.OFFICE_HOUR ?? 12) - 12) * 3600e3;
   const keyOf = (i) => `${AGENTS[i % 4]}:${i}`;
   const make = (i, status, over = {}) => ({
     key: keyOf(i), id: String(i), agent: AGENTS[i % 4], title: `會話 ${i} session`, status,

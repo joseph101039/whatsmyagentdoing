@@ -148,6 +148,8 @@ function dumpPeople({ clips }) {
       run.push({ clip, dt, bones: Object.fromEntries(bones.map((n) => [n.name, r(n.localToWorld(n.position.clone().set(0.3, -0.4, 0.15)))])) });
     };
     for (const from of clips) for (const to of clips) if (from !== to) { step(from, 0.05); step(from, 0.4); step(to, 0.1); step(to, 0.3); }
+    // Changes that come before the last one is over, there and back.
+    for (let k = 0; k < 60; k++) step(clips[(k * 7 + (k % 3) * 2) % clips.length], 0.04 + (k % 4) * 0.03);
     const tracks = Object.fromEntries(clips.map((name) => {
       const clip = gltf.animations.find((c) => c.name === name);
       if (!clip) throw new Error(`${file} has no clip ${name}`);
