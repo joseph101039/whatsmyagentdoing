@@ -43,7 +43,8 @@ async function dumpRoom({ pods }) {
   // Parts that move or change stay separate nodes with a name.
   const names = new Map(), groups = new Map();
   plan.desks.forEach((d, i) => { const m = o.screens.get(d); if (!m) throw new Error(`desk ${i} has no screen`); names.set(m, `screen-${i}`); });
-  o.blinkers.forEach((b) => names.set(b.m, `led-${b.r * 4 + b.k}`));
+  // Fully lit: the frame above may have caught a light in its dark blink.
+  o.blinkers.forEach((b) => { names.set(b.m, `led-${b.r * 4 + b.k}`); b.m.material.emissiveIntensity = 1; });
   if (o.arcadeScreen) names.set(o.arcadeScreen, 'arcade');
   if (o.ball) names.set(o.ball, 'ball');
   if (o.bedCover) names.set(o.bedCover, 'cover');
