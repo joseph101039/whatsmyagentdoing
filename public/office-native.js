@@ -145,7 +145,7 @@ export class NativeOffice {
   // and somewhere to draw it; time spent hidden does not count.
   watch() {
     if (this.shown || this.dead) return;
-    const due = this.hasList && this.values.visible && !document.hidden && this.box.w > 0 && this.box.h > 0;
+    const due = this.hasList && this.values.visible && !this.covered && !document.hidden && this.box.w > 0 && this.box.h > 0;
     if (due && !this.timer) this.timer = setTimeout(() => this.fail('no picture in time'), FIRST_PICTURE_MS);
     else if (!due && this.timer) { clearTimeout(this.timer); this.timer = null; }
   }
@@ -155,6 +155,7 @@ export class NativeOffice {
   event(kind, d) {
     if (kind === 'ready') { this.shown = true; clearTimeout(this.timer); this.markReady(true); }
     else if (kind === 'failed') this.fail(d.reason);
+    else if (kind === 'window') { this.covered = !d.on; this.watch(); }
     else if (kind === 'hover') {
       this.hoverKey = d.key || null;
       this.root.style.cursor = d.key ? 'pointer' : 'default';

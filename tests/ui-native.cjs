@@ -144,8 +144,14 @@ const check = (name) => { checks.push(name); console.log('PASS', name); };
         await page.evaluate(() => { state.view = 'list'; render(); });
         await page.waitForTimeout(3000);
         assert.equal(await page.evaluate(() => officeKind), 'native:office');
-        const back = Date.now();
+        // Covered by another window, which only the app may notice.
+        const window = (on) => page.evaluate((o) => __officeNativeEvent(office.gen, 'window', { on: o }), on);
+        await window(false);
         await page.evaluate(() => { state.view = 'office'; render(); });
+        await page.waitForTimeout(5500);
+        assert.equal(await page.evaluate(() => officeKind), 'native:office');
+        const back = Date.now();
+        await window(true);
         await webgl(page);
         assert.ok(Date.now() - back > 4500);
         check('an app that never answers is given five visible seconds');

@@ -857,7 +857,7 @@ async function makeOffice() {
   office.delegatingLabel = waitLabel;
   render();
   const ok = await mine.ready;
-  if (office !== mine || (native && turn !== making)) return;
+  if (office !== mine || turn !== making) return; // something else was picked meanwhile
   if (!ok && high) {
     // 3D failed (no WebGL, missing files…): fall back to the 2D office.
     setLoading(true, L.failed3d);
