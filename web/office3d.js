@@ -1041,23 +1041,6 @@ export class Office3D extends window.Office {
     a.current = name;
   }
 
-  facing(p, st) {
-    if (p.path.length) return null;
-    if (p.mode === 'work' && p.desk) {
-      if (p.desk.yaw != null) return p.desk.yaw;
-      return p.desk.side === 'n' ? 0 : Math.PI;
-    }
-    const q = p.poi;
-    if (!q) return null;
-    if (q.yaw != null) return q.yaw;
-    if (q.pair) {
-      const other = this.plan.pois.find((o) => o.pair === q.pair && o !== q);
-      return Math.atan2(other.x - q.x, 0);
-    }
-    if (q.act === 'vending' || q.act === 'plant') return -Math.PI / 2;
-    return st.face === 'back' ? Math.PI : 0;
-  }
-
   syncActors(dt) {
     let sleeping = false;
     for (const [k, a] of this.actors) {
@@ -1067,17 +1050,9 @@ export class Office3D extends window.Office {
       const a = this.actorFor(p);
       const st = this.stateOf(p);
       p.pose = st.pose;
-      const anim = {
-        walk: 'walk', wave: 'emote-yes', coffee: 'holding-right', water: 'holding-right', read: 'holding-both',
-        phone: 'holding-right', arcade: 'interact-right', whiteboard: 'interact-right', foosball: 'interact-left',
-        pingpong: 'interact-right', vending: 'interact-right', fridge: 'interact-left', sink: 'interact-right',
-      }[st.pose === 'walk' ? 'walk' : st.act] || (st.pose === 'sit' ? 'sit' : 'idle');
-      let chosen = anim;
-      if (st.act === 'station') chosen = p.s.status === 'thinking' ? 'idle' : (p.desk.anim || 'interact-right');
-      else if (!p.path.length && p.poi && p.poi.anim && (!p.poi.pair || this.pairPlaying(p.poi.pair))) chosen = p.poi.anim;
       const lying = st.pose === 'lie';
       if (a.still && !lying) { a.still = false; if (a.actions.idle) a.actions.idle.paused = false; }
-      this.play(a, chosen);
+      this.play(a, this.clipFor(p, st));
       a.mixer.update(dt);
 
       // position + facing

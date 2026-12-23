@@ -69,6 +69,13 @@
     done: '#5f9a4c', error: '#de4b40', interrupted: '#9b9a94', idle: '#9b9a94',
   };
 
+  // Character clips by activity, for renderers with animated models.
+  const CLIPS = {
+    walk: 'walk', wave: 'emote-yes', coffee: 'holding-right', water: 'holding-right', read: 'holding-both',
+    phone: 'holding-right', arcade: 'interact-right', whiteboard: 'interact-right', foosball: 'interact-left',
+    pingpong: 'interact-right', vending: 'interact-right', fridge: 'interact-left', sink: 'interact-right',
+  };
+
   const ACT_EMOJI = {
     coffee: '☕', water: '💧', fridge: '🍎', sink: '🫧', beanbag: '🎧',
     window: '☁️', read: '📖', whiteboard: '✏️', arcade: '🎮', pingpong: '🏓', plant: '🌱',
@@ -1370,6 +1377,34 @@
         return { pose: q.sit ? 'sit' : 'stand', face: q.face === 'side' ? 'front' : q.face, act: q.act, sitZ: q.sit || 0 };
       }
       return { pose: 'stand', face: 'front', act: null, sitZ: 0 };
+    }
+
+    // ------------------------------------------------- pose for 3D renderers
+
+    // Which way someone stands or sits (radians, 0 = towards +y); null leaves
+    // it to the walking direction.
+    facing(p, st) {
+      if (p.path.length) return null;
+      if (p.mode === 'work' && p.desk) {
+        if (p.desk.yaw != null) return p.desk.yaw;
+        return p.desk.side === 'n' ? 0 : Math.PI;
+      }
+      const q = p.poi;
+      if (!q) return null;
+      if (q.yaw != null) return q.yaw;
+      if (q.pair) {
+        const other = this.plan.pois.find((o) => o.pair === q.pair && o !== q);
+        return Math.atan2(other.x - q.x, 0);
+      }
+      if (q.act === 'vending' || q.act === 'plant') return -Math.PI / 2;
+      return st.face === 'back' ? Math.PI : 0;
+    }
+
+    // Name of the character model's animation clip for what they are doing.
+    clipFor(p, st) {
+      if (st.act === 'station') return p.s.status === 'thinking' ? 'idle' : (p.desk.anim || 'interact-right');
+      if (!p.path.length && p.poi && p.poi.anim && (!p.poi.pair || this.pairPlaying(p.poi.pair))) return p.poi.anim;
+      return CLIPS[st.pose === 'walk' ? 'walk' : st.act] || (st.pose === 'sit' ? 'sit' : 'idle');
     }
 
     person(p) {
