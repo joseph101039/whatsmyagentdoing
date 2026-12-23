@@ -7,7 +7,8 @@
 //          rules AgentDeck's native renderer runs with a recording)
 // Without scenes it records the built-in office and the four scene packs, and
 // stops if one is not installed. OFFICE_HOUR=6 and OFFICE_DARK=1 record another
-// time of day and the dark colours.
+// time of day and the dark colours, OFFICE_SIZE=320x200 and OFFICE_SCALE=2
+// another size and a screen with twice the pixels.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -76,13 +77,14 @@ function fakeClock() {
   Math.random = () => (rules || next || random)();
 }
 
-async function record(scene) {
+async function record([scene, across, down]) {
   const S = window.OfficeScenario;
   const { Office3D } = await import('/office3d.js');
   if (office) office.destroy();
   window.__set(0);
   const box = document.createElement('div');
-  box.style.cssText = 'position:fixed;left:0;top:0;width:900px;height:560px;z-index:99';
+  box.style.cssText = 'position:fixed;left:0;top:0;z-index:99';
+  box.style.width = `${across}px`; box.style.height = `${down}px`;
   document.body.append(box);
   const opts = { label: S.label };
   if (scene !== 'office') opts.scene = { ...(await fetch(`/scenes/${scene}/manifest.json`).then((r) => r.json())), base: `/scenes/${scene}/` };
@@ -224,7 +226,8 @@ async function main() {
   if (native && !rest[0]) throw new Error('usage: office-trace.cjs --native <recorded dir>');
   if (!native && fs.existsSync(first) && fs.readdirSync(first).length) throw new Error(`${first} is not empty; old recordings would mix in`);
   process.env.WMAD_NO_UPDATE_CHECK = '1';
-  const hour = Number(process.env.OFFICE_HOUR ?? 12), dark = !!process.env.OFFICE_DARK;
+  const hour = Number(process.env.OFFICE_HOUR ?? 12), dark = !!process.env.OFFICE_DARK, scale = Number(process.env.OFFICE_SCALE ?? 1);
+  const [width, height] = (process.env.OFFICE_SIZE ?? '900x560').split('x').map(Number);
   globalThis.OFFICE_HOUR = hour;
   require('./office-scenario.js');
   const S = globalThis.OfficeScenario;
@@ -240,7 +243,7 @@ async function main() {
   let code = 0;
   try {
     await Promise.all(scenes.map(async (scene) => {
-      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: dark ? 'dark' : 'light', timezoneId: S.TIME_ZONE });
+      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, deviceScaleFactor: scale, colorScheme: dark ? 'dark' : 'light', timezoneId: S.TIME_ZONE });
       page.on('pageerror', (e) => console.error(scene, String(e)));
       await page.addInitScript(`globalThis.OFFICE_HOUR = ${hour};`);
       await page.addInitScript({ path: path.join(__dirname, 'office-scenario.js') });
@@ -252,13 +255,13 @@ async function main() {
         code = compareNative(rest[0], await page.evaluate(tellNative));
         return;
       }
-      const { json, seen, pictures } = await page.evaluate(record, scene);
+      const { json, seen, pictures } = await page.evaluate(record, [scene, width, height]);
       fs.writeFileSync(path.join(first, `${scene}.json`), json);
       for (const [t, png] of Object.entries(pictures)) fs.writeFileSync(path.join(first, `${scene}-${t}.png`), Buffer.from(png, 'base64'));
       console.log(scene, JSON.stringify(seen));
     }));
     // Written last: a folder without it is an unfinished recording.
-    if (!native) fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE, start: S.START, dark }));
+    if (!native) fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE, start: S.START, dark, size: [width, height], scale }));
   } finally { await browser.close(); server.close(); server.closeAllConnections?.(); }
   return code;
 }

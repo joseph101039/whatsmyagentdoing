@@ -86,9 +86,10 @@ async function dumpRoom({ pods }) {
       const p = m.getWorldPosition(m.position.clone());
       lights.push({ name: m === o.lampLight ? 'lamp' : 'booth', at: p.toArray(), color: rgb(m.color), intensity: m === o.lampLight ? 2.2 : m.intensity, distance: m.distance });
     } else if (m.isLine) {
-      // WebGL draws these one pixel wide; SceneKit needs a surface. They
+      // WebGL draws these one pixel wide; SceneKit needs a surface, here about
+      // a pixel on a Retina screen. They
       // hang flat on the back wall, so a thin strip facing +z does.
-      const P = m.geometry.attributes.position, half = 0.012, pos = [], nor = [], idx = [], v = m.position.clone();
+      const P = m.geometry.attributes.position, half = 0.007, pos = [], nor = [], idx = [], v = m.position.clone();
       for (let i = 0; i + 1 < P.count; i++) {
         const a = v.fromBufferAttribute(P, i).applyMatrix4(m.matrixWorld).toArray(), b = v.fromBufferAttribute(P, i + 1).applyMatrix4(m.matrixWorld).toArray();
         const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1, ex = dx / l * half, ey = dy / l * half, n = pos.length / 3;
