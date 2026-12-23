@@ -807,16 +807,30 @@ function setLoading(on, text) {
   officeEl.classList.toggle('loading', on);
   if (text) document.getElementById('loaderText').textContent = text;
 }
+// Inside AgentDeck the app can draw the built-in 3D office itself. Once that
+// fails, this page stays with WebGL until it is loaded again.
+let nativeFailed = false;
 async function makeOffice() {
   const high = state.quality === 'high';
   const scene = high && state.scene !== 'office' && state.scenes.some((x) => x.id === state.scene) ? state.scene : 'office';
-  const kind = high ? `high:${scene}` : 'mid';
+  const native = high && scene === 'office' && !!window.__officeNative && !nativeFailed;
+  const kind = native ? 'native:office' : high ? `high:${scene}` : 'mid';
   if (kind === officeKind) return;
   officeKind = kind;
   setLoading(true, high ? L.loading3d : L.loading2d);
   let Cls = window.Office;
   const opts = { ...officeOpts, showAgent: state.showAgent };
-  if (high) {
+  // The saved quality stays: only WebGL failing too means going to 2D.
+  const withoutNative = () => { nativeFailed = true; hideTip(); makeOffice(); };
+  if (native) {
+    try {
+      const m = await import('/office-native.js');
+      if (officeKind !== kind) return;
+      if (!m.nativeAllowed()) throw new Error('the app is not listening');
+      Cls = m.NativeOffice;
+      opts.onFailed = () => { if (officeKind === kind) withoutNative(); };
+    } catch (e) { console.error(e); if (officeKind === kind) withoutNative(); return; }
+  } else if (high) {
     try {
       Cls = (await import('/office3d.js')).Office3D;
       if (scene !== 'office') {
@@ -832,6 +846,7 @@ async function makeOffice() {
     mine = new Cls(officeEl, opts);
   } catch (e) {
     console.error(e);
+    if (native) { office = null; return withoutNative(); }
     mine = new window.Office(officeEl, officeOpts);
     if (high) { state.quality = 'mid'; store.set('quality', 'mid'); officeKind = 'mid'; syncControls(); }
   }
@@ -840,7 +855,7 @@ async function makeOffice() {
   office.delegatingLabel = waitLabel;
   render();
   const ok = await mine.ready;
-  if (office !== mine) return;
+  if (office !== mine || (native && officeKind !== kind)) return;
   if (!ok && high) {
     // 3D failed (no WebGL, missing files…): fall back to the 2D office.
     setLoading(true, L.failed3d);

@@ -3,6 +3,8 @@
 // version before it.
 // Usage: node scripts/office-trace.cjs <new dir> [scene …]     (record)
 //        node scripts/office-trace.cjs --diff <dir a> <dir b>  (compare)
+//        node scripts/office-trace.cjs --native <dir>          (compare the
+//          rules AgentDeck's native renderer runs with a recording)
 // Without scenes it records the built-in office and the four scene packs, and
 // stops if one is not installed.
 const fs = require('node:fs');
@@ -52,23 +54,32 @@ function diff(dirA, dirB) {
 // loaded, then only __set() moves the clock.
 function fakeClock() {
   const RealDate = Date, now = performance.now.bind(performance), random = Math.random;
-  let at = null, next = null;
+  let at = null, next = null, rules = null;
   window.__set = (ms) => { at = ms; };
-  window.__seed = (n) => { next = window.OfficeScenario.random(n); };
+  // The rules get random numbers of their own: three.js names every object it
+  // makes with Math.random, which would shift whatever is drawn afterwards.
+  window.__seed = (n, o) => {
+    next = window.OfficeScenario.random(n);
+    const own = window.OfficeScenario.random(n);
+    for (const k of ['update', 'step']) {
+      const f = o[k];
+      o[k] = function (...a) { const was = rules; rules = own; try { return f.apply(this, a); } finally { rules = was; } };
+    }
+  };
   const wall = () => (at === null ? RealDate.now() : window.OfficeScenario.START + at);
   window.Date = class extends RealDate {
     constructor(...a) { if (a.length) super(...a); else super(wall()); }
     static now() { return wall(); }
   };
   performance.now = () => (at === null ? now() : at);
-  Math.random = () => (next ? next() : random());
+  Math.random = () => (rules || next || random)();
 }
 
 async function record(scene) {
   const S = window.OfficeScenario;
   const { Office3D } = await import('/office3d.js');
   if (office) office.destroy();
-  window.__set(0); window.__seed(S.SEED);
+  window.__set(0);
   const box = document.createElement('div');
   box.style.cssText = 'position:fixed;left:0;top:0;width:900px;height:560px;z-index:99';
   document.body.append(box);
@@ -79,7 +90,7 @@ async function record(scene) {
   o.delegatingLabel = S.delegatingLabel;
   for (let i = 0; !o.loaded; i++) { if (i > 1200 || o.loadError) throw new Error(o.loadError || 'load timed out'); await new Promise((r) => setTimeout(r, 50)); }
   await Promise.all(Object.values(window.OFFICE_AGENT_BADGES).map((b) => b.image.decode()));
-  window.__seed(S.SEED);
+  window.__seed(S.SEED, o);
 
   // Every label is recorded once more around (0, 0), so the same label at
   // another place on screen is the same recording.
@@ -105,7 +116,7 @@ async function record(scene) {
   const count = (k) => { seen[k] = (seen[k] || 0) + 1; };
   for (let n = 0; n < S.SECONDS * S.FPS; n++) {
     const t = n / S.FPS;
-    window.__set(1000 + t * 1000);
+    window.__set(1000 + Math.round(t * 1000));
     while (rosters.length && rosters[0][0] <= t) o.update(structuredClone(rosters.shift()[1]));
     while (mouse.length && mouse[0][0] <= t) Object.assign(o, mouse.shift()[1]);
     drawn = new Map();
@@ -144,23 +155,80 @@ async function record(scene) {
   return { json: JSON.stringify({ scene, labels, frames }), seen, pictures };
 }
 
+// The same story told by public/office-native-sim.js, as the fields it shares
+// with a recording. Runs in the page, for the browser's text widths.
+function tellNative() {
+  const S = window.OfficeScenario, root = document.createElement('div');
+  document.body.append(root);
+  window.__set(0);
+  const o = new window.NativeSim(root, { label: S.label });
+  o.dead = true;
+  o.delegatingLabel = S.delegatingLabel;
+  const pen = S.recorder(), begin = pen.begin, probe = document.createElement('canvas').getContext('2d');
+  const width = (font, t) => { probe.font = font; return probe.measureText(t).width; };
+  o.ctx = new Proxy(pen, { get: (c, k) => (k === 'begin' ? () => begin(width) : c[k]), set: (c, k, v) => { c[k] = v; return true; } });
+  window.__seed(S.SEED, o);
+  const rosters = S.rosters.slice(), mouse = S.mouse.slice(), frames = [];
+  for (let n = 0; n < S.SECONDS * S.FPS; n++) {
+    const t = n / S.FPS;
+    window.__set(1000 + Math.round(t * 1000));
+    while (rosters.length && rosters[0][0] <= t) o.update(structuredClone(rosters.shift()[1]));
+    while (mouse.length && mouse[0][0] <= t) Object.assign(o, mouse.shift()[1]);
+    // The recorded office was built a second before its first step.
+    const state = o.advance(performance.now(), n ? 1 / S.FPS : 0.25), room = o.fixtures(Date.now()), games = o.games();
+    // Labels are redrawn every 200ms, every other step here.
+    const labels = n % 2 ? null : Object.fromEntries(o.labels(true).map(({ key, ...l }) => [key, l]));
+    const table = o.plan.props.find((q) => q.t === 'foosball');
+    frames.push({
+      t, desks: room.screens.length, hot: state.hot, off: o.offDuty,
+      people: Object.fromEntries(state.people.map((p) => [p.key, {
+        desk: p.desk, poi: p.poi, pose: p.pose, act: p.act, clip: p.clip, face: p.face == null ? null : p.face, at: [p.x, p.y],
+        cup: p.hold === 'cup' || p.hold === 'water', book: p.hold === 'book', label: labels ? labels[p.key] : null,
+      }])),
+      screens: room.screens.map(([c, i]) => (c ? [c, i] : [0])), leds: room.leds,
+      ball: games.ball, rods: games.rods && games.rods.map(([z, turn]) => [table.y + 0.4 + z, turn]),
+    });
+  }
+  return JSON.stringify(frames);
+}
+
+function compareNative(dir, mine) {
+  const { frames, labels } = JSON.parse(fs.readFileSync(path.join(dir, 'office.json'), 'utf8')), stats = { values: 0, gap: 0 };
+  const theirs = frames.map((f, n) => ({
+    t: f.t, desks: f.desks, hot: f.walking || f.playing.length > 0, off: f.off,
+    people: Object.fromEntries(Object.entries(f.people).map(([k, p]) => [k, {
+      // A place counts for the native renderer once they have arrived.
+      desk: p.path.length ? -1 : p.desk, poi: p.path.length ? -1 : p.poi, pose: p.pose, act: p.act, clip: p.clip, face: p.face, at: p.at,
+      cup: !!p.cup, book: !!p.book, label: n % 2 ? null : labels[p.label[0]],
+    }])),
+    screens: f.screens.map(([c, i]) => (c ? [c, i] : [0])), leds: f.leds,
+    ball: f.ball[0] ? f.ball.slice(1) : null, rods: f.playing.includes('fb') ? f.rods : null,
+  }));
+  const gap = firstDifference(theirs, JSON.parse(mine), stats);
+  console.log(gap ? `native: DIFFERENT ${gap}` : `native: same as ${dir}, ${stats.values} values, largest gap ${stats.gap}`);
+  return gap ? 1 : 0;
+}
+
 async function main() {
   const [first, ...rest] = process.argv.slice(2);
   if (first === '--diff') return diff(rest[0], rest[1]);
   if (!first) throw new Error('usage: office-trace.cjs <new dir> [scene …]');
-  if (fs.existsSync(first) && fs.readdirSync(first).length) throw new Error(`${first} is not empty; old recordings would mix in`);
+  const native = first === '--native';
+  if (native && !rest[0]) throw new Error('usage: office-trace.cjs --native <recorded dir>');
+  if (!native && fs.existsSync(first) && fs.readdirSync(first).length) throw new Error(`${first} is not empty; old recordings would mix in`);
   process.env.WMAD_NO_UPDATE_CHECK = '1';
   require('./office-scenario.js');
   const S = globalThis.OfficeScenario;
   const { chromium } = require('playwright');
   const { DemoWatcher } = require('../src/demo');
   const { createServer } = require('../src/server');
-  const scenes = rest.length ? rest : SCENES;
+  const scenes = native ? ['office'] : rest.length ? rest : SCENES;
   for (const s of scenes) if (s !== 'office' && !fs.existsSync(path.join(os.homedir(), '.whatsmyagentdoing', 'scenes', s, 'manifest.json'))) throw new Error(`scene pack ${s} is not installed`);
-  fs.mkdirSync(first, { recursive: true });
+  if (!native) fs.mkdirSync(first, { recursive: true });
   const server = createServer(new DemoWatcher(), { demo: true, privacy: false });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const browser = await chromium.launch({ args: ['--use-angle=metal', '--enable-gpu'] });
+  let code = 0;
   try {
     await Promise.all(scenes.map(async (scene) => {
       const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: 'light', timezoneId: S.TIME_ZONE });
@@ -169,14 +237,19 @@ async function main() {
       await page.addInitScript(fakeClock);
       await page.goto(`http://127.0.0.1:${server.address().port}/?view=office&quality=mid`);
       await page.waitForFunction(() => typeof office !== 'undefined' && office);
+      if (native) {
+        await page.addScriptTag({ path: path.join(__dirname, '../public/office-native-sim.js') });
+        code = compareNative(rest[0], await page.evaluate(tellNative));
+        return;
+      }
       const { json, seen, pictures } = await page.evaluate(record, scene);
       fs.writeFileSync(path.join(first, `${scene}.json`), json);
       for (const [t, png] of Object.entries(pictures)) fs.writeFileSync(path.join(first, `${scene}-${t}.png`), Buffer.from(png, 'base64'));
       console.log(scene, JSON.stringify(seen));
     }));
     // Written last: a folder without it is an unfinished recording.
-    fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE }));
+    if (!native) fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE }));
   } finally { await browser.close(); server.close(); server.closeAllConnections?.(); }
-  return 0;
+  return code;
 }
 main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(1); });
