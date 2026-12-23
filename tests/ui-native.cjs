@@ -92,6 +92,19 @@ const check = (name) => { checks.push(name); console.log('PASS', name); };
         assert.ok(kinds.indexOf('down') > 0 && kinds.lastIndexOf('move') > kinds.indexOf('down') && kinds.lastIndexOf('up') > kinds.lastIndexOf('move'), kinds.join());
         assert.equal((await of(page, 'wheel'))[0].dy, 120);
         check('presses, moves and the wheel arrive in order');
+        await page.evaluate(() => {
+          sent.length = 0;
+          for (const [type, scale] of [['gesturestart', 1], ['gesturechange', 1.5], ['gesturechange', 3], ['gestureend', 3]]) {
+            const e = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: 200, clientY: 300 });
+            officeEl.dispatchEvent(e);
+            if (!e.defaultPrevented) throw new Error(`${type} was left to the browser`);
+          }
+        });
+        const turns = await of(page, 'wheel');
+        assert.equal(turns.length, 2);
+        assert.ok(Math.abs(0.95 ** (turns.reduce((n, m) => n + m.dy, 0) / 100) - 3) < 1e-9);
+        assert.deepEqual([turns[0].x, turns[0].y], [200, 300]);
+        check('a pinch zooms by as much as the fingers spread');
 
         await page.evaluate(() => { state.quality = 'mid'; syncControls(); makeOffice(); });
         await page.waitForFunction(() => office.framesShown > 3);

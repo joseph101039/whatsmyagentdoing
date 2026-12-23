@@ -51,7 +51,11 @@ export class NativeOffice {
       pointercancel: (e) => this.post('cancel', e),
       pointerleave: (e) => this.post('leave', e),
       contextmenu: (e) => e.preventDefault(),
-      wheel: (e) => { e.preventDefault(); this.flush(); send({ type: 'wheel', gen: this.gen, x: e.clientX, y: e.clientY, dy: e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1) * (e.ctrlKey ? 10 : 1) }); },
+      wheel: (e) => this.wheel(e, e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1) * (e.ctrlKey ? 10 : 1)),
+      // WebKit's trackpad pinch, told as the wheel that zooms as much.
+      gesturestart: (e) => { e.preventDefault(); this.pinched = e.scale; },
+      gesturechange: (e) => { this.wheel(e, Math.log(e.scale / this.pinched) / Math.log(0.95) * 100); this.pinched = e.scale; },
+      gestureend: (e) => e.preventDefault(),
     };
     for (const [k, f] of Object.entries(this.on)) root.addEventListener(k, f, k === 'wheel' ? { passive: false } : undefined);
     this.measure();
@@ -125,6 +129,12 @@ export class NativeOffice {
   post(kind, e, flushed) {
     if (!flushed) this.flush(); // keep the order of moves and presses
     send({ type: 'pointer', gen: this.gen, kind, x: e.clientX, y: e.clientY, pans: e.button === 2 || e.shiftKey || e.metaKey || e.ctrlKey });
+  }
+
+  wheel(e, dy) {
+    e.preventDefault();
+    this.flush();
+    if (Number.isFinite(dy)) send({ type: 'wheel', gen: this.gen, x: e.clientX, y: e.clientY, dy });
   }
 
   // The first picture is due five seconds after there is something to draw
