@@ -1,155 +1,182 @@
-// Records what the 3D office does with a fixed clock, fixed random numbers and
-// a fixed script of sessions, so a refactor can be compared run against run.
-// Usage: node scripts/office-trace.cjs <out dir> [scene …]     (record)
+// Records what the 3D office does during scripts/office-scenario.js (fixed
+// clock, random numbers and sessions), so a change can be compared with the
+// version before it.
+// Usage: node scripts/office-trace.cjs <new dir> [scene …]     (record)
 //        node scripts/office-trace.cjs --diff <dir a> <dir b>  (compare)
-// Scenes default to the built-in office plus every installed scene pack.
+// Without scenes it records the built-in office and the four scene packs, and
+// stops if one is not installed.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const SCENES = ['office', 'cafe', 'castle', 'pirate', 'station'];
 const TOLERANCE = 1e-6;
+const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+
+// First difference between two recordings, or null. Numbers may differ by
+// TOLERANCE; everything else, structure included, must match.
+function firstDifference(a, b, stats, at = '') {
+  if (kind(a) !== kind(b)) return `${at}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`;
+  if (kind(a) === 'array' || kind(a) === 'object') {
+    const keys = Object.keys(a);
+    if (keys.join('\n') !== Object.keys(b).join('\n')) return `${at}: fields differ (${keys.length} / ${Object.keys(b).length}): ${keys.filter((k) => !(k in b)).concat(Object.keys(b).filter((k) => !(k in a))).slice(0, 5)}`;
+    for (const k of keys) { const d = firstDifference(a[k], b[k], stats, `${at}.${k}`); if (d) return d; }
+    return null;
+  }
+  stats.values++;
+  if (kind(a) !== 'number') return a === b ? null : `${at}: ${JSON.stringify(a)} / ${JSON.stringify(b)}`;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return `${at}: not a finite number`;
+  stats.gap = Math.max(stats.gap, Math.abs(a - b));
+  return Math.abs(a - b) <= TOLERANCE ? null : `${at}: ${a} / ${b}`;
+}
 
 function diff(dirA, dirB) {
+  const [ma, mb] = [dirA, dirB].map((d) => JSON.parse(fs.readFileSync(path.join(d, 'meta.json'), 'utf8')));
+  const metaGap = firstDifference(ma, mb, { values: 0, gap: 0 });
+  if (metaGap) throw new Error(`recorded differently, cannot compare${metaGap}`);
   let bad = 0;
-  const names = fs.readdirSync(dirA).filter((f) => f.endsWith('.json'));
-  if (!names.length || names.join() !== fs.readdirSync(dirB).filter((f) => f.endsWith('.json')).join()) throw new Error('the two folders hold different scenes');
-  for (const f of names) {
-    const [a, b] = [dirA, dirB].map((d) => JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')));
-    let worst = 0, first = null, values = 0;
-    const walk = (x, y, at) => {
-      if (first) return;
-      if (typeof x === 'number' && typeof y === 'number') {
-        values++;
-        worst = Math.max(worst, Math.abs(x - y));
-        if (Math.abs(x - y) > TOLERANCE) first = `${at}: ${x} / ${y}`;
-      } else if (x && y && typeof x === 'object' && typeof y === 'object') {
-        const keys = new Set([...Object.keys(x), ...Object.keys(y)]);
-        for (const k of keys) walk(x[k], y[k], `${at}.${k}`);
-      } else { values++; if (x !== y) first = `${at}: ${JSON.stringify(x)} / ${JSON.stringify(y)}`; }
-    };
-    walk(a, b, f);
-    const same = fs.readFileSync(path.join(dirA, f.replace('.json', '.png'))).equals(fs.readFileSync(path.join(dirB, f.replace('.json', '.png'))));
-    console.log(first ? 'DIFFERENT' : 'same', f, `${a.frames.length} frames, ${values} values, largest gap ${worst}`, `picture ${same ? 'identical' : 'differs'}`, first || '');
-    if (first) bad++;
+  for (const scene of ma.scenes) {
+    const [a, b] = [dirA, dirB].map((d) => JSON.parse(fs.readFileSync(path.join(d, `${scene}.json`), 'utf8')));
+    const stats = { values: 0, gap: 0 };
+    let found = firstDifference(a, b, stats, scene);
+    if (!found && a.frames.length !== ma.frames) found = `${a.frames.length} frames, expected ${ma.frames}`;
+    const pictures = ma.pictures.map((s) => `${scene}-${s}.png`).filter((f) => !fs.readFileSync(path.join(dirA, f)).equals(fs.readFileSync(path.join(dirB, f))));
+    if (found || pictures.length) bad++;
+    console.log(found ? 'DIFFERENT' : 'same     ', scene, `${a.frames.length} frames, ${stats.values} values, ${a.labels.length} labels, largest gap ${stats.gap};`,
+      pictures.length ? `PICTURES DIFFER: ${pictures.join(' ')}` : `${ma.pictures.length} pictures identical`, found || '');
   }
-  process.exit(bad ? 1 : 0);
+  return bad ? 1 : 0;
 }
 
 // Runs in the page before anything else. Real time until the office has
 // loaded, then only __set() moves the clock.
 function fakeClock() {
-  const RealDate = Date, now = performance.now.bind(performance);
-  let at = null, seed = 1;
+  const RealDate = Date, now = performance.now.bind(performance), random = Math.random;
+  let at = null, next = null;
   window.__set = (ms) => { at = ms; };
-  window.__seed = (n) => { seed = n; };
-  const START = RealDate.UTC(2026, 0, 5, 4, 0, 0);
-  const wall = () => (at === null ? RealDate.now() : START + at);
+  window.__seed = (n) => { next = window.OfficeScenario.random(n); };
+  const wall = () => (at === null ? RealDate.now() : window.OfficeScenario.START + at);
   window.Date = class extends RealDate {
     constructor(...a) { if (a.length) super(...a); else super(wall()); }
     static now() { return wall(); }
   };
   performance.now = () => (at === null ? now() : at);
-  const random = Math.random;
-  Math.random = () => {
-    if (at === null) return random();
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+  Math.random = () => (next ? next() : random());
 }
 
-async function record({ scene, seconds, seed }) {
+async function record(scene) {
+  const S = window.OfficeScenario;
   const { Office3D } = await import('/office3d.js');
   if (office) office.destroy();
-  window.__set(0); window.__seed(seed);
+  window.__set(0); window.__seed(S.SEED);
   const box = document.createElement('div');
   box.style.cssText = 'position:fixed;left:0;top:0;width:900px;height:560px;z-index:99';
   document.body.append(box);
-  const opts = { label: (s) => s.title };
+  const opts = { label: S.label };
   if (scene !== 'office') opts.scene = { ...(await fetch(`/scenes/${scene}/manifest.json`).then((r) => r.json())), base: `/scenes/${scene}/` };
   const o = new Office3D(box, opts);
   o.dead = true; // its own loop stops here; frames below are driven by hand
-  o.delegatingLabel = (s) => `waiting ${s.delegating || s.bgTasks}`;
+  o.delegatingLabel = S.delegatingLabel;
   for (let i = 0; !o.loaded; i++) { if (i > 1200 || o.loadError) throw new Error(o.loadError || 'load timed out'); await new Promise((r) => setTimeout(r, 50)); }
-  window.__seed(seed);
+  await Promise.all(Object.values(window.OFFICE_AGENT_BADGES).map((b) => b.image.decode()));
+  window.__seed(S.SEED);
 
-  // Labels: every call on the 2D context, as a running hash.
-  let hash = 0;
-  const mix = (t) => { for (let i = 0; i < t.length; i++) hash = Math.imul(hash ^ t.charCodeAt(i), 16777619) >>> 0; };
-  const real = o.ctx;
-  o.ctx = new Proxy(real, {
-    get(c, k) { const v = c[k]; return typeof v !== 'function' ? v : (...a) => { mix(k + a.map((x) => (typeof x === 'number' ? x.toFixed(6) : x && x.src ? new URL(x.src).pathname : String(x))).join()); return v.apply(c, a); }; },
-    set(c, k, v) { c[k] = v; mix(`${String(k)}=${v}`); return true; },
-  });
+  // Every label is recorded once more around (0, 0), so the same label at
+  // another place on screen is the same recording.
+  const pen = S.recorder(), probe = document.createElement('canvas').getContext('2d');
+  const width = (font, t) => { probe.font = font; return probe.measureText(t).width; };
+  const labels = [], known = new Map();
+  let drawn = new Map();
+  const bubble = o.bubble;
+  o.bubble = function (p, at) {
+    const real = this.ctx;
+    pen.begin(width); this.ctx = pen;
+    let r;
+    try { r = bubble.call(this, p, { x: 0, y: 0, act: at.act }); } finally { this.ctx = real; }
+    const one = { ops: pen.end(), boxes: r.boxes, y0: r.y0 }, text = JSON.stringify(one);
+    if (!known.has(text)) { known.set(text, labels.length); labels.push(one); }
+    drawn.set(p.key, [known.get(text), at.x, at.y]);
+    return bubble.call(this, p, at);
+  };
 
-  const AGENTS = ['claude', 'codex', 'gemini', 'muse'], BUSY = ['thinking', 'tool', 'typing', 'waiting', 'error'];
-  const start = Date.now();
-  const make = (i, status, over = {}) => ({ key: `a:${i}`, id: String(i), agent: AGENTS[i % 4], title: `會話 ${i} session`, status, activity: 'Bash: npm test', startedAt: start + i, lastEventAt: start, ...over });
-  // Seconds -> the roster from then on.
-  const script = [
-    [0, () => [...Array(6).keys()].map((i) => make(i, BUSY[i % 5])).concat([10, 11, 12, 13, 14].map((i) => make(i, 'done')), make(15, 'idle'), make(16, 'idle'))],
-    [40, () => [...Array(10).keys()].map((i) => make(i, BUSY[(i + 1) % 5], i === 3 ? { stage: { n: 2, total: 7, name: 'Review' } } : i === 4 ? { delegating: 2, status: 'tool' } : i > 7 ? { subagent: true, parentId: '1', spawnedBy: 'codex', task: '補測試' } : {})).concat([10, 11, 12, 13].map((i) => make(i, 'done')))],
-    [80, () => [...Array(21).keys()].map((i) => make(i, BUSY[(i + 2) % 5]))],
-    [110, () => [0, 1].map((i) => make(i, 'thinking')).concat([10, 11, 12, 13, 14, 15, 16, 17, 18, 19].map((i) => make(i, i % 3 ? 'done' : 'idle')))],
-    [230, () => [make(0, 'tool')]],
-  ];
-  const ids = (v) => Math.round(v * 1e9) / 1e9;
-  const frames = [], seen = { clips: {}, acts: {}, poses: {} };
-  const FPS = 10;
-  for (let n = 0; n < seconds * FPS; n++) {
-    const t = n / FPS;
+  const num = (v) => { if (!Number.isFinite(v)) throw new Error(`not a finite number in ${scene}`); return Math.round(v * 1e9) / 1e9; };
+  const color = (m) => [m.emissive.getHex(), num(m.emissiveIntensity)];
+  const rosters = S.rosters.slice(), mouse = S.mouse.slice(), frames = [], pictures = {}, seen = {};
+  const count = (k) => { seen[k] = (seen[k] || 0) + 1; };
+  for (let n = 0; n < S.SECONDS * S.FPS; n++) {
+    const t = n / S.FPS;
     window.__set(1000 + t * 1000);
-    while (script.length && script[0][0] <= t) o.update(script.shift()[1]());
-    if (n === 600) o.hoverKey = 'a:10';
-    if (n === 700) { o.hoverKey = null; o.holdKey = 'a:11'; }
-    if (n === 780) o.holdKey = null;
+    while (rosters.length && rosters[0][0] <= t) o.update(structuredClone(rosters.shift()[1]));
+    while (mouse.length && mouse[0][0] <= t) Object.assign(o, mouse.shift()[1]);
+    drawn = new Map();
     o.frame(performance.now());
-    const fr = { t, desks: o.plan.desks.length, off: o.offDuty, labels: hash, people: {} };
+    const people = {};
     for (const p of o.people.values()) {
-      const a = o.actors.get(p.key), st = o.stateOf(p);
-      fr.people[p.key] = [p.mode, p.path.length, p.pose, a && a.current, p.poi ? p.poi.act : null, st.act, ids(p.x), ids(p.y), a && ids(a.obj.rotation.y), a && ids(a.obj.rotation.x), a && ids(a.obj.position.x), a && ids(a.obj.position.y), a && ids(a.obj.position.z), a && a.cup.visible, a && a.book.visible];
-      if (a) seen.clips[a.current] = (seen.clips[a.current] || 0) + 1;
-      if (st.act) seen.acts[st.act] = (seen.acts[st.act] || 0) + 1;
-      seen.poses[st.pose] = (seen.poses[st.pose] || 0) + 1;
+      const a = o.actors.get(p.key), st = o.stateOf(p), yaw = o.facing(p, st), clip = a.current;
+      // A clip the model lacks would be played as `idle` under the wanted name.
+      if (!a.actions[clip]) throw new Error(`${scene}: no clip ${clip}`);
+      people[p.key] = {
+        mode: p.mode, desk: p.desk ? o.plan.desks.indexOf(p.desk) : -1, poi: p.poi ? o.plan.pois.indexOf(p.poi) : -1,
+        path: p.path.map((q) => [num(q.x), num(q.y)]), pose: st.pose, act: st.act || '', clip, face: yaw == null ? null : num(yaw),
+        at: [num(p.x), num(p.y)], turn: [num(a.obj.rotation.x), num(a.obj.rotation.y)], body: a.obj.position.toArray().map(num),
+        cup: a.cup.visible, book: a.book.visible, label: drawn.get(p.key).map(num),
+      };
+      count(`clip ${clip}`); count(`pose ${st.pose}`); if (st.act) count(`act ${st.act}`);
+      if (p.s.subagent && p.desk) count(`subagent desk ${o.plan.desks.indexOf(p.desk)}`);
     }
-    for (const pair of ['pp', 'fb']) if (o.pairPlaying(pair)) seen.acts[`playing ${pair}`] = (seen.acts[`playing ${pair}`] || 0) + 1;
-    frames.push(fr);
+    const playing = ['pp', 'fb'].filter((q) => o.pairPlaying(q));
+    for (const q of playing) count(`playing ${q}`);
+    frames.push({
+      t, desks: o.plan.desks.length, off: o.offDuty, walking: o.walking(), playing, people,
+      screens: [...o.screens.values()].map((m) => color(m.material)), leds: o.blinkers.map((b) => num(b.m.material.emissiveIntensity)),
+      ball: o.ball ? [o.ball.visible, ...o.ball.position.toArray().map(num)] : [], rods: (o.rods || []).map((r) => [num(r.position.z), num(r.rotation.z)]),
+      hit: o.hit.map((h) => [h.key, num(h.x0), num(h.x1), num(h.y0), num(h.y1)]),
+    });
+    if (S.pictures.includes(t)) {
+      // Read straight after drawing, before the browser clears the WebGL buffer.
+      const c = document.createElement('canvas'), g = c.getContext('2d'), gl = o.gl.domElement;
+      c.width = gl.width; c.height = gl.height;
+      g.drawImage(gl, 0, 0); g.drawImage(o.canvas, 0, 0, c.width, c.height);
+      pictures[t] = c.toDataURL('image/png').split(',')[1];
+    }
     if (n % 100 === 99) await new Promise((r) => setTimeout(r));
   }
-  o.frame(performance.now());
-  // Read straight after drawing, before the browser clears the WebGL buffer.
-  const c = document.createElement('canvas'); c.width = o.gl.domElement.width; c.height = o.gl.domElement.height;
-  c.getContext('2d').drawImage(o.gl.domElement, 0, 0); c.getContext('2d').drawImage(o.canvas, 0, 0, c.width, c.height);
-  return { frames, seen, png: c.toDataURL('image/png').split(',')[1] };
+  return { json: JSON.stringify({ scene, labels, frames }), seen, pictures };
 }
 
-(async () => {
+async function main() {
   const [first, ...rest] = process.argv.slice(2);
   if (first === '--diff') return diff(rest[0], rest[1]);
-  if (!first) throw new Error('usage: office-trace.cjs <out dir> [scene …]');
+  if (!first) throw new Error('usage: office-trace.cjs <new dir> [scene …]');
+  if (fs.existsSync(first) && fs.readdirSync(first).length) throw new Error(`${first} is not empty; old recordings would mix in`);
   process.env.WMAD_NO_UPDATE_CHECK = '1';
+  require('./office-scenario.js');
+  const S = globalThis.OfficeScenario;
   const { chromium } = require('playwright');
   const { DemoWatcher } = require('../src/demo');
   const { createServer } = require('../src/server');
-  const installed = path.join(os.homedir(), '.whatsmyagentdoing', 'scenes');
-  const scenes = rest.length ? rest : ['office', ...(fs.existsSync(installed) ? fs.readdirSync(installed).filter((d) => fs.existsSync(path.join(installed, d, 'manifest.json'))) : [])];
+  const scenes = rest.length ? rest : SCENES;
+  for (const s of scenes) if (s !== 'office' && !fs.existsSync(path.join(os.homedir(), '.whatsmyagentdoing', 'scenes', s, 'manifest.json'))) throw new Error(`scene pack ${s} is not installed`);
   fs.mkdirSync(first, { recursive: true });
   const server = createServer(new DemoWatcher(), { demo: true, privacy: false });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const browser = await chromium.launch({ args: ['--use-angle=metal', '--enable-gpu'] });
   try {
     await Promise.all(scenes.map(async (scene) => {
-      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: 'light' });
+      const page = await browser.newPage({ viewport: { width: 900, height: 560 }, colorScheme: 'light', timezoneId: S.TIME_ZONE });
       page.on('pageerror', (e) => console.error(scene, String(e)));
+      await page.addInitScript({ path: path.join(__dirname, 'office-scenario.js') });
       await page.addInitScript(fakeClock);
       await page.goto(`http://127.0.0.1:${server.address().port}/?view=office&quality=mid`);
       await page.waitForFunction(() => typeof office !== 'undefined' && office);
-      const { frames, seen, png } = await page.evaluate(record, { scene, seconds: 250, seed: Number(process.env.SEED || 2) });
-      fs.writeFileSync(path.join(first, `${scene}.json`), JSON.stringify({ scene, frames }));
-      fs.writeFileSync(path.join(first, `${scene}.png`), Buffer.from(png, 'base64'));
-      console.log(scene, frames.length, 'frames', JSON.stringify(seen));
+      const { json, seen, pictures } = await page.evaluate(record, scene);
+      fs.writeFileSync(path.join(first, `${scene}.json`), json);
+      for (const [t, png] of Object.entries(pictures)) fs.writeFileSync(path.join(first, `${scene}-${t}.png`), Buffer.from(png, 'base64'));
+      console.log(scene, JSON.stringify(seen));
     }));
+    // Written last: a folder without it is an unfinished recording.
+    fs.writeFileSync(path.join(first, 'meta.json'), JSON.stringify({ scenes, seed: S.SEED, frames: S.SECONDS * S.FPS, pictures: S.pictures, timeZone: S.TIME_ZONE }));
   } finally { await browser.close(); server.close(); server.closeAllConnections?.(); }
-  process.exit(0);
-})().catch((e) => { console.error(e); process.exit(1); });
+  return 0;
+}
+main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(1); });
